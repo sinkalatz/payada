@@ -1,0 +1,8 @@
+{
+  "name": "School Fees Manager",
+  "description": "School fee collection and payroll management system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

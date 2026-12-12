@@ -1,0 +1,11 @@
+{
+  "name": "school-fees-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node ../node_modules/vite/bin/vite.js --config ../vite.config.ts",
+    "build": "node ../node_modules/vite/bin/vite.js build --config ../vite.config.ts",
+    "preview": "node ../node_modules/vite/bin/vite.js preview --config ../vite.config.ts"
+  }
+}

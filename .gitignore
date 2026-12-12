@@ -1,0 +1,17 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.runtime-install*
+backend/.runtime-install*
+backend/node_modules/
+backend/data/
+deploy/
+school-fees-server/
+school-fees-frontend/
+school-fees-backend/
+frontend/dist/

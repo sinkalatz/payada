@@ -1,0 +1,3269 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
+import { initializeApp as initializeAdminApp, getApps as getAdminApps } from "firebase-admin/app";
+import { getAuth as getAdminAuth } from "firebase-admin/auth";
+import { OAuth2Client } from "google-auth-library";
+import {
+  buildSqlConnectionUrl,
+  getPublicInstallInfo,
+  hashPassword,
+  loadRuntimeInstallConfig,
+  normalizeDbProvider,
+  saveRuntimeInstallConfig,
+  signDeployDownloadTicket,
+  signSessionToken,
+  verifyDeployDownloadTicket,
+  verifyPassword,
+  verifySessionToken,
+  type DbProvider,
+  type FirebaseWebConfig,
+} from "./installConfig.ts";
+import {
+  COLLECTION_TABLE_MAP,
+  countCollectionRows,
+  deleteCollectionRowsWithTx,
+  deleteDocumentWithTx,
+  ensureNeonSchema,
+  executeApprovedExternalIntoSqlDatabases,
+  executeApprovedPrimaryMirrorSync,
+  flushBackgroundPrimaryQueue,
+  generateDocId,
+  getActiveDbProvider,
+  getDocumentRow,
+  getFullMirrorSyncStatus,
+  getSchemaSql,
+  isPrimaryFailoverActive,
+  isSqlMode,
+  maskEmailHint,
+  previewExternalAgainstActiveLocal,
+  previewPrimaryAndMirrorSync,
+  queryCollectionRows,
+  resetMirrorOnDatabaseSwitch,
+  runFastSqlWriteBatch,
+  runInSqlTransaction,
+  setSyncChangeNotifier,
+  setSyncProgressNotifier,
+  startBackgroundSyncLoop,
+  syncPrimaryAndMirror,
+  testSqlConnection,
+  upsertBatchDirectWithTx,
+  upsertDocumentWithTx,
+  type FastWriteOpInput,
+  type QueryFilter,
+  type SyncProgressPayload,
+} from "./neonDb.ts";
+import {
+  flushPendingSqlitePersistsSync,
+  normalizeUserRole,
+  normalizeUserStatus,
+  stripDangerousKeys,
+} from "./sqlShared.ts";
+import {
+  applyMirrorOps,
+  deleteMirrorOutboxSeqs,
+  getMirrorOutboxItems,
+  getSqliteBackupFilePath,
+  getSqliteMirrorDb,
+  mirrorCountCollectionRows,
+  reconcileBidirectionalSnapshot,
+  setMirrorStates,
+  type ConflictResolutionChoice,
+  type MirrorOp,
+} from "./sqliteMirror.ts";
+import { generateMigrationSql } from "./migrationSql.ts";
+
+function getFirebaseAdminAuth(projectId?: string) {
+  const targetProject = String(
+    projectId || loadRuntimeInstallConfig().firebaseConfig?.projectId || process.env.FIREBASE_PROJECT_ID || "",
+  ).trim();
+  if (!targetProject) {
+    throw new Error("Firebase project is not configured yet. Complete system installation first.");
+  }
+  const existing = getAdminApps().find((a) => a.name === targetProject);
+  if (existing) {
+    return getAdminAuth(existing);
+  }
+  const app = initializeAdminApp({ projectId: targetProject }, targetProject);
+  return getAdminAuth(app);
+}
+
+interface VerifiedCaller {
+  uid: string;
+  email?: string;
+  emailVerified?: boolean;
+  isCustomSession?: boolean;
+  name?: string;
+  picture?: string;
+  firebase?: { sign_in_provider?: string };
+}
+
+interface AuthedRequest extends Request {
+  authUser?: VerifiedCaller;
+  callerProfile?: Record<string, unknown> | null;
+  callerProfileDocId?: string;
+}
+
+const googleOAuthClient = new OAuth2Client();
+const sseClients = new Set<{ res: Response; isSuperAdmin: boolean }>();
+let latestSyncProgress: SyncProgressPayload | null = null;
+
+function broadcastCollectionUpdates(collections: string[]) {
+  if (!collections.length || !sseClients.size) return;
+  const unique = [...new Set(collections)];
+  const payload = `data: ${JSON.stringify({ type: "changed", collections: unique, at: Date.now() })}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.res.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function broadcastSyncProgress(progress: SyncProgressPayload) {
+  latestSyncProgress = progress;
+  if (!sseClients.size) return;
+  const payload = `data: ${JSON.stringify({ type: "sync_progress", ...progress })}\n\n`;
+  for (const client of sseClients) {
+    if (!client.isSuperAdmin) continue;
+    try {
+      client.res.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function sanitizeUserDoc(data: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!data) return null;
+  const copy = { ...data };
+  delete copy.passwordHash;
+  delete copy.googleSub;
+  return copy;
+}
+
+function parseAnyTimestampMs(val: unknown): number {
+  if (!val) return 0;
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val === "string") {
+    const parsed = Date.parse(val);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  if (typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    if (typeof obj.ms === "number" && Number.isFinite(obj.ms)) return obj.ms;
+    if (typeof obj.seconds === "number" && Number.isFinite(obj.seconds)) return obj.seconds * 1000;
+    if (typeof obj.iso === "string") {
+      const parsed = Date.parse(obj.iso);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+  }
+  return 0;
+}
+
+function sanitizeTokenDocForCaller(
+  data: Record<string, unknown> | null,
+  profile: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null {
+  if (!data) return null;
+  if (isApprovedSuperAdmin(profile) || (isApprovedSchoolAdmin(profile) && data.schoolId === profile?.schoolId)) {
+    return data;
+  }
+  const copy = { ...data };
+  delete copy.recipientPhone;
+  delete copy.whatsappError;
+  return copy;
+}
+
+async function verifyIncomingToken(token: string): Promise<VerifiedCaller> {
+  if (token.startsWith("sfm.")) {
+    const claims = verifySessionToken(token);
+    if (!claims) {
+      throw new Error("Invalid or expired session token.");
+    }
+    return {
+      uid: claims.uid,
+      email: claims.email,
+      emailVerified: true,
+      isCustomSession: true,
+      name: claims.name,
+      picture: claims.picture,
+      firebase: {
+        sign_in_provider: claims.authSource === "google_oauth" ? "google.com" : "password",
+      },
+    };
+  }
+
+  const adminAuth = getFirebaseAdminAuth();
+  const decoded = await adminAuth.verifyIdToken(token);
+  return {
+    uid: decoded.uid,
+    email: decoded.email,
+    emailVerified: Boolean(decoded.email_verified),
+    isCustomSession: false,
+    name: decoded.name,
+    picture: decoded.picture,
+    firebase: {
+      sign_in_provider: decoded.firebase?.sign_in_provider,
+    },
+  };
+}
+
+async function verifyGoogleCredential(credential: string, expectedClientId: string) {
+  if (!credential || !expectedClientId) {
+    throw new Error("Google credential and Google Cloud OAuth Client ID are required.");
+  }
+  const ticket = await googleOAuthClient.verifyIdToken({
+    idToken: credential,
+    audience: expectedClientId,
+  });
+  const payload = ticket.getPayload();
+  if (!payload || !payload.email || !payload.email_verified) {
+    throw new Error("Google account email could not be verified.");
+  }
+  return {
+    uid: `google_${payload.sub}`,
+    sub: payload.sub,
+    email: payload.email.toLowerCase(),
+    name: payload.name || payload.email.split("@")[0],
+    picture: payload.picture || "",
+  };
+}
+
+function scoreMatchedUserRow(row: { id: string; data: Record<string, unknown> }, caller: VerifiedCaller): number {
+  const role = normalizeUserRole(row.data?.role);
+  const status = normalizeUserStatus(row.data?.status);
+  let score = 0;
+  if (row.id === caller.uid) score -= 100;
+  else if (String(row.data?.uid || "") === caller.uid || String(row.data?.firebaseUid || "") === caller.uid) score -= 50;
+  if (status === "approved") score -= 20;
+  if (role === "super_admin") score -= 10;
+  else if (role === "school_admin") score -= 5;
+  return score;
+}
+
+async function resolveCallerUserRow(
+  caller: VerifiedCaller,
+): Promise<{ docId: string; data: Record<string, unknown> } | null> {
+  const direct = await getDocumentRow("users", caller.uid);
+  if (direct.exists && direct.data) {
+    return { docId: direct.id, data: direct.data };
+  }
+
+  const allUsers = await queryCollectionRows("users", []);
+  const uidMatches = allUsers.filter(
+    (u) =>
+      u.id === caller.uid ||
+      String(u.data?.uid || "").trim() === caller.uid ||
+      String(u.data?.firebaseUid || "").trim() === caller.uid,
+  );
+  if (uidMatches.length > 0) {
+    uidMatches.sort((a, b) => scoreMatchedUserRow(a, caller) - scoreMatchedUserRow(b, caller));
+    return { docId: uidMatches[0].id, data: uidMatches[0].data };
+  }
+
+  const callerEmail = String(caller.email || "").trim().toLowerCase();
+  if (callerEmail && (caller.isCustomSession || caller.emailVerified)) {
+    const emailMatches = allUsers.filter(
+      (u) => String(u.data?.email || "").trim().toLowerCase() === callerEmail,
+    );
+    if (emailMatches.length > 0) {
+      emailMatches.sort((a, b) => scoreMatchedUserRow(a, caller) - scoreMatchedUserRow(b, caller));
+      return { docId: emailMatches[0].id, data: emailMatches[0].data };
+    }
+  }
+
+  return null;
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization || "";
+  if (!header.startsWith("Bearer ")) {
+    return res.status(401).json({ error: "Unauthorized: missing auth token." });
+  }
+  const token = header.slice("Bearer ".length).trim();
+  if (!token) {
+    return res.status(401).json({ error: "Unauthorized: empty auth token." });
+  }
+  try {
+    const caller = await verifyIncomingToken(token);
+    req.authUser = caller;
+    try {
+      const resolved = await resolveCallerUserRow(caller);
+      req.callerProfile = resolved ? resolved.data : null;
+      req.callerProfileDocId = resolved ? resolved.docId : caller.uid;
+    } catch (err) {
+      console.error("Failed resolving caller profile:", err);
+      req.callerProfile = null;
+      req.callerProfileDocId = caller.uid;
+    }
+    return next();
+  } catch (err) {
+    console.error("Token verification failed:", err);
+    return res.status(401).json({ error: "Unauthorized: invalid or expired auth token." });
+  }
+}
+
+function isApprovedSuperAdmin(profile: Record<string, unknown> | null | undefined): boolean {
+  return (
+    normalizeUserRole(profile?.role) === "super_admin" &&
+    normalizeUserStatus(profile?.status) === "approved"
+  );
+}
+
+function isApprovedStaff(profile: Record<string, unknown> | null | undefined): boolean {
+  return (
+    normalizeUserStatus(profile?.status) === "approved" &&
+    Boolean(String(profile?.schoolId || "").trim())
+  );
+}
+
+function isApprovedSchoolAdmin(profile: Record<string, unknown> | null | undefined): boolean {
+  return (
+    normalizeUserRole(profile?.role) === "school_admin" &&
+    normalizeUserStatus(profile?.status) === "approved" &&
+    Boolean(String(profile?.schoolId || "").trim())
+  );
+}
+
+function sameSchool(profile: Record<string, unknown> | null | undefined, schoolId: unknown): boolean {
+  const target = String(schoolId || "").trim();
+  const mine = String(profile?.schoolId || "").trim();
+  return isApprovedStaff(profile) && Boolean(target) && mine === target;
+}
+
+function canReadPayroll(profile: Record<string, unknown> | null | undefined, schoolId: unknown): boolean {
+  return (
+    isApprovedSuperAdmin(profile) ||
+    (sameSchool(profile, schoolId) &&
+      ["school_admin", "accountant", "head_of_school"].includes(normalizeUserRole(profile?.role)))
+  );
+}
+
+function canWritePayroll(profile: Record<string, unknown> | null | undefined, schoolId: unknown): boolean {
+  return (
+    isApprovedSuperAdmin(profile) ||
+    (sameSchool(profile, schoolId) &&
+      ["school_admin", "accountant"].includes(normalizeUserRole(profile?.role)))
+  );
+}
+
+function filterReadableRows(
+  collectionName: string,
+  rows: Array<{ id: string; data: Record<string, unknown> }>,
+  uid: string,
+  profile: Record<string, unknown> | null | undefined,
+): Array<{ id: string; data: Record<string, unknown> }> {
+  const mapped = isApprovedSuperAdmin(profile)
+    ? rows
+    : rows.filter(({ id, data }) => {
+        switch (collectionName) {
+          case "users":
+            return id === uid || (isApprovedSchoolAdmin(profile) && data.schoolId === profile?.schoolId);
+          case "accessTokens":
+            return isApprovedSchoolAdmin(profile) && data.schoolId === profile?.schoolId;
+          case "schools":
+            return sameSchool(profile, id);
+          case "classes":
+          case "feeNames":
+          case "feeTypes":
+          case "bankAccounts":
+          case "students":
+          case "payments":
+          case "setupRegistrations":
+            return sameSchool(profile, data.schoolId);
+          case "payrolls":
+          case "payrollEmployees":
+          case "payrollSettings":
+          case "payrollContributions":
+          case "payrollLoans":
+            return canReadPayroll(profile, data.schoolId);
+          case "pdfLayouts":
+            return isApprovedStaff(profile) && id === `${String(profile?.schoolId || "")}_fees_report`;
+          case "excelLayouts":
+            return isApprovedStaff(profile) && data.schoolId === profile?.schoolId;
+          case "activityLogs":
+            return (
+              (isApprovedSchoolAdmin(profile) && data.schoolId === profile?.schoolId) ||
+              data.actorUid === uid
+            );
+          case "systemSettings":
+            return (
+              id === "bootstrap" ||
+              (id === "academicYears" && isApprovedStaff(profile)) ||
+              ((id === "whatsapp" || id === "academicYears") && isApprovedSchoolAdmin(profile))
+            );
+          default:
+            return false;
+        }
+      });
+
+  if (collectionName === "users") {
+    return mapped.map((row) => ({ id: row.id, data: sanitizeUserDoc(row.data) || {} }));
+  }
+  return mapped;
+}
+
+function canReadSingleDoc(
+  collectionName: string,
+  docId: string,
+  data: Record<string, unknown> | null,
+  uid: string,
+  profile: Record<string, unknown> | null | undefined,
+): boolean {
+  if (isApprovedSuperAdmin(profile)) return true;
+  if (collectionName === "systemSettings") {
+    if (docId === "bootstrap") return true;
+    if (docId === "academicYears") return isApprovedStaff(profile) || isApprovedSchoolAdmin(profile);
+    if (docId === "whatsapp") return isApprovedSchoolAdmin(profile);
+    return false;
+  }
+  if (!data) {
+    if (collectionName === "users" && docId === uid) return true;
+    if (collectionName === "accessTokens") return true;
+    if (collectionName === "schools" && sameSchool(profile, docId)) return true;
+    if (collectionName === "pdfLayouts" && isApprovedStaff(profile) && docId === `${String(profile?.schoolId || "")}_fees_report`) {
+      return true;
+    }
+    if (
+      (collectionName === "setupRegistrations" || collectionName === "excelLayouts") &&
+      isApprovedStaff(profile) &&
+      docId.startsWith(`${String(profile?.schoolId || "")}_`)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (collectionName === "accessTokens") {
+    if (isApprovedSchoolAdmin(profile) && data.schoolId === profile?.schoolId) return true;
+    if (data.status !== "active") return false;
+    const expMs = parseAnyTimestampMs(data.expiresAt);
+    return expMs <= 0 || Date.now() <= expMs;
+  }
+  return filterReadableRows(collectionName, [{ id: docId, data }], uid, profile).length > 0;
+}
+
+async function assertWriteAuthorized(
+  collectionName: string,
+  op: "create" | "set" | "merge" | "update" | "delete",
+  docId: string,
+  payload: Record<string, unknown>,
+  authUser: VerifiedCaller,
+  profile: Record<string, unknown> | null | undefined,
+  profileDocId?: string,
+) {
+  if (isApprovedSuperAdmin(profile)) {
+    return;
+  }
+
+  const uid = authUser.uid;
+  const selfDocId = profileDocId || uid;
+  const isSelfDoc = docId === uid || docId === selfDocId;
+  const existingRow = docId ? await getDocumentRow(collectionName, docId) : { id: "", exists: false, data: null };
+  const existing = existingRow.data;
+
+  switch (collectionName) {
+    case "systemSettings": {
+      if (docId === "bootstrap" && (op === "create" || op === "set") && !existingRow.exists) {
+        const signInProvider = authUser.firebase?.sign_in_provider;
+        if (signInProvider === "google.com" && payload.firstSuperAdminUid === uid) {
+          return;
+        }
+      }
+      throw new Error("Permission denied on systemSettings.");
+    }
+    case "users": {
+      if (op === "delete") {
+        if (isSelfDoc && existing?.status === "pending_token") return;
+        throw new Error("Permission denied deleting user.");
+      }
+      if (!existingRow.exists && docId === uid) {
+        const bootstrapRow = await getDocumentRow("systemSettings", "bootstrap");
+        if (!bootstrapRow.exists) {
+          if (
+            authUser.firebase?.sign_in_provider === "google.com" &&
+            payload.role === "super_admin" &&
+            payload.status === "approved" &&
+            payload.schoolId == null
+          ) {
+            return;
+          }
+        } else if (payload.role === "staff" && payload.status === "pending_token" && payload.schoolId == null) {
+          return;
+        }
+        throw new Error("Permission denied creating user profile.");
+      }
+      if (isSelfDoc && existing) {
+        const protectedImmutableSelfFields = [
+          "uid",
+          "email",
+          "authProvider",
+          "bootstrappedSuperAdmin",
+          "approvedAt",
+          "firebaseUid",
+          "googleSub",
+          "emailVerified",
+          "tokenDeadlineAt",
+        ];
+        for (const field of protectedImmutableSelfFields) {
+          if (field in payload && payload[field] !== existing[field]) {
+            throw new Error(`Permission denied modifying ${field}.`);
+          }
+        }
+        const touchesRestricted =
+          ("role" in payload && payload.role !== existing.role) ||
+          ("status" in payload && payload.status !== existing.status) ||
+          ("schoolId" in payload && payload.schoolId !== existing.schoolId);
+        if (!touchesRestricted) return;
+        if (
+          (op === "update" || op === "merge") &&
+          existing.status === "pending_token" &&
+          payload.status === "token_verified" &&
+          (!("role" in payload) || payload.role === "staff") &&
+          typeof payload.tokenCode === "string"
+        ) {
+          const tokenRow = await getDocumentRow("accessTokens", payload.tokenCode);
+          if (
+            tokenRow.exists &&
+            tokenRow.data?.status === "used" &&
+            (tokenRow.data?.usedBy === uid || tokenRow.data?.usedBy === selfDocId) &&
+            payload.schoolId === tokenRow.data?.schoolId
+          ) {
+            return;
+          }
+        }
+      }
+      if (
+        (op === "update" || op === "merge") &&
+        isApprovedSchoolAdmin(profile) &&
+        existing &&
+        sameSchool(profile, existing.schoolId) &&
+        sameSchool(profile, payload.schoolId) &&
+        (!("uid" in payload) || payload.uid === existing.uid) &&
+        (!("email" in payload) || payload.email === existing.email) &&
+        (!("bootstrappedSuperAdmin" in payload) || payload.bootstrappedSuperAdmin === existing.bootstrappedSuperAdmin) &&
+        ["staff", "accountant", "head_of_school"].includes(String(existing.role || "")) &&
+        ["staff", "accountant", "head_of_school"].includes(String(payload.role || existing.role)) &&
+        existing.status === "token_verified" &&
+        payload.status === "approved"
+      ) {
+        return;
+      }
+      throw new Error("Permission denied modifying user.");
+    }
+    case "accessTokens": {
+      if (op === "delete") {
+        if (isApprovedSchoolAdmin(profile) && existing?.schoolId === profile?.schoolId) return;
+        throw new Error("Permission denied deleting token.");
+      }
+      if (!existingRow.exists) {
+        if (
+          isApprovedSchoolAdmin(profile) &&
+          payload.code === docId &&
+          payload.status === "active" &&
+          payload.schoolId === profile?.schoolId
+        ) {
+          return;
+        }
+        throw new Error("Permission denied creating token.");
+      }
+      if (
+        isApprovedSchoolAdmin(profile) &&
+        existing &&
+        existing.schoolId === profile?.schoolId &&
+        (!("schoolId" in payload) || payload.schoolId === existing.schoolId)
+      ) {
+        return;
+      }
+      if (
+        (op === "update" || op === "merge" || op === "set") &&
+        existing?.status === "active" &&
+        payload.status === "used" &&
+        payload.usedBy === uid &&
+        (!("schoolId" in payload) || payload.schoolId === existing.schoolId) &&
+        (!("code" in payload) || payload.code === existing.code)
+      ) {
+        const expMs = parseAnyTimestampMs(existing.expiresAt);
+        if (expMs > 0 && Date.now() > expMs) {
+          throw new Error("Permission denied: access token has expired.");
+        }
+        const allowedClaimKeys = new Set(["status", "usedBy", "usedByEmail", "usedAt", "updatedAt", "schoolId", "code"]);
+        const hasUnexpectedKey = Object.keys(payload).some((key) => !allowedClaimKeys.has(key));
+        if (!hasUnexpectedKey) {
+          return;
+        }
+      }
+      throw new Error("Permission denied modifying token.");
+    }
+    case "schools": {
+      if (op === "update" && isApprovedSchoolAdmin(profile) && sameSchool(profile, docId)) {
+        if (!("name" in payload) || payload.name === existing?.name) return;
+      }
+      throw new Error("Permission denied on schools.");
+    }
+    case "classes":
+    case "feeNames":
+    case "feeTypes":
+    case "bankAccounts":
+    case "setupRegistrations": {
+      if (existing && "schoolId" in payload && String(payload.schoolId || "").trim() !== String(existing.schoolId || "").trim()) {
+        throw new Error("Permission denied changing schoolId.");
+      }
+      const targetSchoolId = existing ? existing.schoolId : payload.schoolId;
+      if (isApprovedSchoolAdmin(profile) && sameSchool(profile, targetSchoolId)) {
+        if (op === "delete" && collectionName === "setupRegistrations") {
+          throw new Error("Permission denied deleting setup registration.");
+        }
+        return;
+      }
+      throw new Error(`Permission denied on ${collectionName}.`);
+    }
+    case "students":
+    case "payments": {
+      if (existing && "schoolId" in payload && String(payload.schoolId || "").trim() !== String(existing.schoolId || "").trim()) {
+        throw new Error("Permission denied changing schoolId.");
+      }
+      const targetSchoolId = existing ? existing.schoolId : payload.schoolId;
+      if (sameSchool(profile, targetSchoolId)) {
+        if (!existingRow.exists && collectionName === "students" && "importedFrom" in payload) {
+          if (isApprovedSchoolAdmin(profile)) return;
+          throw new Error("Permission denied importing students.");
+        }
+        return;
+      }
+      throw new Error(`Permission denied on ${collectionName}.`);
+    }
+    case "payrolls":
+    case "payrollEmployees":
+    case "payrollSettings":
+    case "payrollContributions":
+    case "payrollLoans": {
+      if (existing && "schoolId" in payload && String(payload.schoolId || "").trim() !== String(existing.schoolId || "").trim()) {
+        throw new Error("Permission denied changing schoolId.");
+      }
+      const targetSchoolId = existing ? existing.schoolId : payload.schoolId;
+      if (canWritePayroll(profile, targetSchoolId)) return;
+      throw new Error(`Permission denied on ${collectionName}.`);
+    }
+    case "activityLogs": {
+      const logSchoolAllowed =
+        !("schoolId" in payload) ||
+        payload.schoolId == null ||
+        payload.schoolId === "" ||
+        sameSchool(profile, payload.schoolId);
+      const actorOk = payload.actorUid === uid || payload.actorUid === selfDocId;
+      if ((op === "create" || op === "set") && !existingRow.exists && actorOk && logSchoolAllowed) {
+        return;
+      }
+      throw new Error("Permission denied on activityLogs.");
+    }
+    case "pdfLayouts":
+    case "excelLayouts":
+    default:
+      throw new Error(`Permission denied on ${collectionName}.`);
+  }
+}
+
+function validateFirebaseConfigInput(raw: unknown): FirebaseWebConfig {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Firebase configuration object is required.");
+  }
+  const obj = raw as Record<string, unknown>;
+  const apiKey = String(obj.apiKey || "").trim();
+  const authDomain = String(obj.authDomain || "").trim();
+  const projectId = String(obj.projectId || "").trim();
+  const appId = String(obj.appId || "").trim();
+  if (!apiKey || !authDomain || !projectId || !appId) {
+    throw new Error("Firebase requires apiKey, authDomain, projectId, and appId.");
+  }
+  if (!/^[a-zA-Z0-9_-]{3,80}$/.test(projectId)) {
+    throw new Error("Invalid Firebase projectId format.");
+  }
+  if (!/^[\x21-\x7E]{10,120}$/.test(apiKey)) {
+    throw new Error("Invalid Firebase Web apiKey format.");
+  }
+  return {
+    apiKey,
+    authDomain,
+    projectId,
+    storageBucket: String(obj.storageBucket || "").trim(),
+    messagingSenderId: String(obj.messagingSenderId || "").trim(),
+    appId,
+  };
+}
+
+async function verifyFirebaseLiveConfig(cfg: FirebaseWebConfig): Promise<{
+  authorizedDomains: string[];
+  firestoreReachable: boolean;
+  existingSuperAdminCount: number;
+  existingSuperAdminHints: string[];
+  existingBootstrapEmail: string;
+}> {
+  const authUrl = `https://www.googleapis.com/identitytoolkit/v3/relyingparty/getProjectConfig?key=${encodeURIComponent(cfg.apiKey)}`;
+  const authRes = await fetch(authUrl, { signal: AbortSignal.timeout(10000) });
+  const authJson = (await authRes.json().catch(() => ({}))) as {
+    authorizedDomains?: string[];
+    error?: { message?: string };
+  };
+  if (!authRes.ok) {
+    const errMsg = authJson.error?.message || "Invalid Firebase Web API Key.";
+    throw new Error(`Firebase Auth check failed (${errMsg}). Verify apiKey from Firebase Console -> Project Settings.`);
+  }
+
+  const fsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/schools?pageSize=1&key=${encodeURIComponent(cfg.apiKey)}`;
+  const fsRes = await fetch(fsUrl, { signal: AbortSignal.timeout(10000) });
+  if (fsRes.status === 404) {
+    const fsErr = (await fsRes.json().catch(() => null)) as { error?: { status?: string; message?: string } } | null;
+    const errMsg = String(fsErr?.error?.message || "");
+    if (fsErr?.error?.status === "NOT_FOUND" || /does not exist|not found/i.test(errMsg)) {
+      throw new Error(
+        `Firestore database '(default)' was not found in project '${cfg.projectId}'. Create Firestore Database in Firebase Console first.`,
+      );
+    }
+  }
+
+  let existingSuperAdminCount = 0;
+  let existingBootstrapEmail = "";
+  const existingSuperAdminHints: string[] = [];
+  try {
+    const bootUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/systemSettings/bootstrap?key=${encodeURIComponent(cfg.apiKey)}`;
+    const bootRes = await fetch(bootUrl, { signal: AbortSignal.timeout(10000) });
+    if (bootRes.ok) {
+      const bootJson = (await bootRes.json().catch(() => null)) as {
+        fields?: {
+          installed?: { booleanValue?: boolean };
+          firstSuperAdminEmail?: { stringValue?: string };
+          firstSuperAdminUid?: { stringValue?: string };
+        };
+      } | null;
+      if (bootJson?.fields) {
+        const installedVal = bootJson.fields.installed?.booleanValue;
+        const firstEmail = String(bootJson.fields.firstSuperAdminEmail?.stringValue || "").trim().toLowerCase();
+        const firstUid = String(bootJson.fields.firstSuperAdminUid?.stringValue || "").trim();
+        if (installedVal || firstEmail || firstUid) {
+          existingSuperAdminCount = 1;
+          existingBootstrapEmail = firstEmail;
+          const hint = maskEmailHint(firstEmail);
+          if (hint) existingSuperAdminHints.push(hint);
+        }
+      }
+    }
+  } catch {
+    // Ignore optional bootstrap probe errors
+  }
+
+  return {
+    authorizedDomains: Array.isArray(authJson.authorizedDomains) ? authJson.authorizedDomains : [],
+    firestoreReachable: fsRes.ok || fsRes.status === 403 || fsRes.status === 401,
+    existingSuperAdminCount,
+    existingSuperAdminHints,
+    existingBootstrapEmail,
+  };
+}
+
+async function canModifyInstallConfig(req: Request): Promise<{ allowed: boolean; caller?: VerifiedCaller; reason?: string }> {
+  const cfg = loadRuntimeInstallConfig();
+  if (!cfg.installed) {
+    return { allowed: true };
+  }
+  const header = req.headers.authorization || "";
+  if (!header.startsWith("Bearer ")) {
+    return { allowed: false, reason: "System is already installed. Super Admin sign-in is required." };
+  }
+  try {
+    const caller = await verifyIncomingToken(header.slice("Bearer ".length).trim());
+    if (isSqlMode()) {
+      const row = await getDocumentRow("users", caller.uid);
+      if (isApprovedSuperAdmin(row.data)) {
+        return { allowed: true, caller };
+      }
+      return { allowed: false, reason: "Super Admin access required." };
+    }
+    if (
+      cfg.installedByEmail &&
+      caller.email?.toLowerCase() !== cfg.installedByEmail.toLowerCase()
+    ) {
+      return { allowed: false, reason: "Super Admin access required." };
+    }
+    return { allowed: true, caller };
+  } catch {
+    return { allowed: false, reason: "Invalid authentication token." };
+  }
+}
+
+export interface BackendAppOptions {
+  exposeRootStatus?: boolean;
+}
+
+export function createBackendApp(options: BackendAppOptions = {}): Express {
+  const { exposeRootStatus = true } = options;
+  const app = express();
+  app.disable("x-powered-by");
+  app.set("trust proxy", 1);
+
+  const rateBuckets = new Map<string, number[]>();
+  function checkRateLimit(bucketKey: string, maxHits: number, windowMs: number): boolean {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const prev = rateBuckets.get(bucketKey) || [];
+    const recent = prev.filter((ts) => ts > cutoff);
+    if (recent.length >= maxHits) {
+      rateBuckets.set(bucketKey, recent);
+      return false;
+    }
+    recent.push(now);
+    rateBuckets.set(bucketKey, recent);
+    if (rateBuckets.size > 5000) {
+      for (const [key, list] of rateBuckets.entries()) {
+        const filtered = list.filter((ts) => ts > cutoff);
+        if (!filtered.length) rateBuckets.delete(key);
+        else rateBuckets.set(key, filtered);
+      }
+    }
+    return true;
+  }
+
+  function clientIpKey(req: Request): string {
+    const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    return fwd || String(req.ip || req.socket?.remoteAddress || "unknown");
+  }
+
+  function rateLimitMiddleware(prefix: string, maxHits: number, windowMs: number) {
+    return (req: Request, res: Response, next: NextFunction) => {
+      const ok = checkRateLimit(`${prefix}:${clientIpKey(req)}`, maxHits, windowMs);
+      if (!ok) {
+        return res.status(429).json({ error: "Too many attempts. Please wait a moment and try again." });
+      }
+      return next();
+    };
+  }
+
+  function extractHostWithoutPort(hostHeader: string): string {
+    const raw = String(hostHeader || "").trim().toLowerCase();
+    if (!raw) return "";
+    if (raw.startsWith("[")) {
+      const endBracket = raw.indexOf("]");
+      return endBracket > 0 ? raw.slice(1, endBracket) : raw;
+    }
+    return raw.split(":")[0] || "";
+  }
+
+  function isTrustedDefaultOrigin(origin: string, reqHost: string): boolean {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      const originHost = parsed.hostname.toLowerCase();
+      const reqHostname = extractHostWithoutPort(reqHost);
+
+      if (reqHost && parsed.host.toLowerCase() === reqHost.toLowerCase()) return true;
+      // Same server hostname or IP across different ports (e.g. frontend :80/:3000 -> backend :4000)
+      if (reqHostname && originHost === reqHostname) return true;
+      // Treat localhost and 127.0.0.1 as same local machine over HTTP
+      if (
+        (originHost === "localhost" || originHost === "127.0.0.1") &&
+        parsed.protocol === "http:"
+      ) {
+        return true;
+      }
+      if (parsed.protocol === "https:" && originHost.endsWith(".run.app")) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  setSyncChangeNotifier((collections) => broadcastCollectionUpdates(collections));
+  setSyncProgressNotifier((progress) => broadcastSyncProgress(progress));
+  startBackgroundSyncLoop();
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+
+    const origin = String(req.headers.origin || "").trim().replace(/\/+$/, "");
+    const allowedRaw = String(process.env.ALLOWED_ORIGINS || "").trim();
+    const reqHost = String(req.headers.host || "");
+    if (origin) {
+      if (allowedRaw) {
+        const list = allowedRaw.split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+        if (list.includes("*") || list.includes(origin)) {
+          res.setHeader("Access-Control-Allow-Origin", list.includes("*") ? "*" : origin);
+        }
+      } else {
+        const cfg = loadRuntimeInstallConfig();
+        const savedOrigins = Array.isArray(cfg.allowedOrigins) ? cfg.allowedOrigins : [];
+        const isPublicSetupOrHealth =
+          req.path === "/api/health" ||
+          req.path === "/health" ||
+          req.path === "/api/install/status" ||
+          req.path === "/" ||
+          (!cfg.installed && req.path.startsWith("/api/install/"));
+        if (
+          isTrustedDefaultOrigin(origin, reqHost) ||
+          savedOrigins.includes(origin) ||
+          isPublicSetupOrHealth
+        ) {
+          res.setHeader("Access-Control-Allow-Origin", origin);
+        }
+      }
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Db-Failover");
+    }
+    if (req.method === "OPTIONS") {
+      return res.sendStatus(204);
+    }
+    return next();
+  });
+
+  app.use(express.json({ limit: "30mb" }));
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    if (req.body && typeof req.body === "object") {
+      req.body = stripDangerousKeys(req.body);
+    }
+    return next();
+  });
+
+  app.use("/api/auth/", rateLimitMiddleware("auth", 30, 5 * 60 * 1000));
+  app.use("/api/install/test-connection", rateLimitMiddleware("install-test", 30, 5 * 60 * 1000));
+  app.use("/api/install/verify-google-token", rateLimitMiddleware("install-google", 25, 5 * 60 * 1000));
+  app.use("/api/install/complete", rateLimitMiddleware("install-complete", 15, 5 * 60 * 1000));
+  app.use("/api/download/", rateLimitMiddleware("deploy-download", 20, 5 * 60 * 1000));
+  app.use("/download/", rateLimitMiddleware("deploy-download-file", 20, 5 * 60 * 1000));
+
+  app.get("/health", (_req: Request, res: Response) => {
+    return res.json({
+      ok: true,
+      service: "school-fees-backend",
+      provider: getActiveDbProvider(),
+    });
+  });
+
+  app.get("/api/health", (_req: Request, res: Response) => {
+    return res.json({
+      ok: true,
+      service: "school-fees-backend",
+      provider: getActiveDbProvider(),
+    });
+  });
+
+  app.get("/api/install/status", async (_req: Request, res: Response) => {
+    const cfg = loadRuntimeInstallConfig();
+    const publicInfo = getPublicInstallInfo(cfg);
+    if (cfg.provider === "none") {
+      return res.json({
+        service: "school-fees-backend",
+        ...publicInfo,
+        schemaReady: false,
+        hasUsers: false,
+      });
+    }
+    if (cfg.provider === "firebase" || !cfg.connectionUrl) {
+      return res.json({
+        service: "school-fees-backend",
+        ...publicInfo,
+        schemaReady: cfg.provider === "firebase" && Boolean(cfg.firebaseConfig?.apiKey && cfg.firebaseConfig?.projectId),
+        hasUsers: false,
+      });
+    }
+    try {
+      const checkPromise = (async () => {
+        await ensureNeonSchema();
+        const userCount = await countCollectionRows("users");
+        return { schemaReady: true, hasUsers: userCount > 0, timedOut: false };
+      })();
+      let statusTimer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<{ schemaReady: boolean; hasUsers: boolean; timedOut: true }>((resolve) => {
+        statusTimer = setTimeout(() => {
+          resolve({ schemaReady: Boolean(cfg.installed), hasUsers: Boolean(cfg.installed), timedOut: true });
+        }, 2200);
+      });
+      const result = await Promise.race([checkPromise, timeoutPromise]);
+      if (statusTimer) clearTimeout(statusTimer);
+      if (result.timedOut) {
+        checkPromise.catch(() => {});
+        const mirrorUsers = await mirrorCountCollectionRows("users").catch(() => 0);
+        return res.json({
+          service: "school-fees-backend",
+          ...publicInfo,
+          schemaReady: Boolean(cfg.installed || mirrorUsers > 0),
+          hasUsers: mirrorUsers > 0 || Boolean(cfg.installed),
+          primaryCheckDeferred: true,
+        });
+      }
+      return res.json({
+        service: "school-fees-backend",
+        ...publicInfo,
+        schemaReady: result.schemaReady,
+        hasUsers: result.hasUsers,
+      });
+    } catch (err) {
+      console.error("Install status SQL check failed:", err);
+      const mirrorUsers = await mirrorCountCollectionRows("users").catch(() => 0);
+      return res.json({
+        service: "school-fees-backend",
+        ...publicInfo,
+        schemaReady: mirrorUsers > 0,
+        hasUsers: mirrorUsers > 0,
+        error: "Unable to reach configured SQL database.",
+      });
+    }
+  });
+
+  app.post("/api/install/test-connection", async (req: Request, res: Response) => {
+    const guard = await canModifyInstallConfig(req);
+    if (!guard.allowed) {
+      return res.status(403).json({ error: guard.reason });
+    }
+    try {
+      const provider = normalizeDbProvider(req.body?.provider);
+      if (provider === "none") {
+        return res.status(400).json({ ok: false, error: "Select a database engine first." });
+      }
+      if (provider === "firebase") {
+        const started = Date.now();
+        const fbCfg = validateFirebaseConfigInput(req.body?.firebaseConfig);
+        const live = await verifyFirebaseLiveConfig(fbCfg);
+        return res.json({
+          ok: true,
+          provider: "firebase",
+          latencyMs: Date.now() - started,
+          existingTables: 19,
+          hasExistingUsers: live.existingSuperAdminCount > 0,
+          existingSuperAdminCount: live.existingSuperAdminCount,
+          existingSuperAdminHints: live.existingSuperAdminHints,
+          authorizedDomains: live.authorizedDomains,
+          firestoreReachable: live.firestoreReachable,
+        });
+      }
+
+      if (provider === "supabase" && req.body?.supabaseUrl) {
+        const rawUrl = String(req.body.supabaseUrl).trim();
+        if (!/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?|^https:\/\/[a-z0-9.-]+/i.test(rawUrl)) {
+          throw new Error("Supabase Project URL must start with https:// (or http://localhost for local Supabase CLI).");
+        }
+      }
+
+      const connectionUrl = buildSqlConnectionUrl({
+        provider,
+        connectionUrl: req.body?.sqlitePath || req.body?.connectionUrl,
+        host: req.body?.host,
+        port: req.body?.port,
+        database: req.body?.database,
+        username: req.body?.username,
+        password: req.body?.password,
+        ssl: req.body?.ssl,
+      });
+
+      const testResult = await testSqlConnection({
+        provider,
+        connectionUrl,
+        ssl: req.body?.ssl,
+      });
+      return res.json({
+        ok: true,
+        latencyMs: testResult.latencyMs,
+        existingTables: testResult.existingTables,
+        hasExistingUsers: testResult.hasExistingUsers,
+        existingSuperAdminCount: testResult.existingSuperAdminCount,
+        existingSuperAdminHints: testResult.existingSuperAdminHints,
+        databaseCreated: testResult.databaseCreated,
+        effectiveSsl: testResult.effectiveSsl,
+        effectiveConnectionUrl: provider === "sqlite" ? testResult.effectiveConnectionUrl : undefined,
+        provider,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Database connection test failed.";
+      return res.status(400).json({ ok: false, error: message });
+    }
+  });
+
+  async function handleSuperAdminSwitchDatabase(req: Request, res: Response) {
+    const guard = await canModifyInstallConfig(req);
+    if (!guard.allowed) {
+      return res.status(403).json({ error: guard.reason || "Super Admin sign-in is required." });
+    }
+    const currentCfg = loadRuntimeInstallConfig();
+    try {
+      saveRuntimeInstallConfig({
+        installed: false,
+        provider: "none",
+        googleClientId: currentCfg.googleClientId || "",
+        firebaseConfig: currentCfg.firebaseConfig || null,
+        allowedOrigins: currentCfg.allowedOrigins,
+      });
+      await resetMirrorOnDatabaseSwitch();
+      return res.json({ ok: true });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to switch database configuration.";
+      return res.status(500).json({ error: message });
+    }
+  }
+
+  app.post("/api/admin/switch-database", handleSuperAdminSwitchDatabase);
+  app.post("/api/install/reset-localhost", handleSuperAdminSwitchDatabase);
+
+  app.post("/api/install/verify-google-token", async (req: Request, res: Response) => {
+    const guard = await canModifyInstallConfig(req);
+    if (!guard.allowed) {
+      return res.status(403).json({ error: guard.reason || "Super Admin sign-in is required." });
+    }
+    try {
+      const credential = String(req.body?.credential || "").trim();
+      const cfg = loadRuntimeInstallConfig();
+      const clientId = String(req.body?.googleClientId || cfg.googleClientId || "").trim();
+      const verified = await verifyGoogleCredential(credential, clientId);
+      return res.json({ ok: true, ...verified });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Google token verification failed.";
+      return res.status(400).json({ ok: false, error: message });
+    }
+  });
+
+  app.post("/api/install/complete", async (req: Request, res: Response) => {
+    const existingCfg = loadRuntimeInstallConfig();
+    if (existingCfg.installed) {
+      return res.status(403).json({ error: "System is already installed and locked." });
+    }
+
+    let tempRuntimeSaved = false;
+    try {
+      const provider: DbProvider = normalizeDbProvider(req.body?.provider);
+      if (provider === "none") {
+        throw new Error("Select a valid database engine and test connection before installing.");
+      }
+      const googleClientId = String(req.body?.googleClientId || "").trim();
+      let firebaseConfig: FirebaseWebConfig | null = null;
+      let firebaseLive: Awaited<ReturnType<typeof verifyFirebaseLiveConfig>> | null = null;
+
+      let connectionUrl: string | undefined;
+      let ssl: boolean | undefined;
+      const supabaseUrl = String(req.body?.supabaseUrl || "").trim() || undefined;
+      const supabaseAnonKey = String(req.body?.supabaseAnonKey || "").trim() || undefined;
+
+      if (provider === "firebase") {
+        firebaseConfig = validateFirebaseConfigInput(req.body?.firebaseConfig);
+        firebaseLive = await verifyFirebaseLiveConfig(firebaseConfig);
+      } else {
+        const rawFb = req.body?.firebaseConfig;
+        if (rawFb && typeof rawFb === "object" && (rawFb.apiKey || rawFb.projectId || rawFb.appId || rawFb.authDomain)) {
+          firebaseConfig = validateFirebaseConfigInput(rawFb);
+          firebaseLive = await verifyFirebaseLiveConfig(firebaseConfig);
+        }
+        ssl = req.body?.ssl !== undefined ? Boolean(req.body.ssl) : undefined;
+        const rawUrl = buildSqlConnectionUrl({
+          provider,
+          connectionUrl: req.body?.sqlitePath || req.body?.connectionUrl,
+          host: req.body?.host,
+          port: req.body?.port,
+          database: req.body?.database,
+          username: req.body?.username,
+          password: req.body?.password,
+          ssl,
+        });
+        const probe = await testSqlConnection({ provider, connectionUrl: rawUrl, ssl });
+        connectionUrl = probe.effectiveConnectionUrl;
+        ssl = probe.effectiveSsl;
+      }
+
+      const superAdminInput = req.body?.superAdmin || {};
+      const rawAction = String(superAdminInput.action || "").trim().toLowerCase();
+      const adminAction: "keep_existing" | "update_existing" | "replace_unknown" | "create_new" =
+        rawAction === "keep_existing"
+          ? "keep_existing"
+          : rawAction === "update_existing"
+            ? "update_existing"
+            : rawAction === "replace_unknown"
+              ? "replace_unknown"
+              : "create_new";
+      const confirmDeleteUnknownSuperAdmins = Boolean(superAdminInput.confirmDeleteUnknownSuperAdmins);
+
+      const adminEmail = String(superAdminInput.email || "").trim().toLowerCase();
+      const adminName = String(superAdminInput.name || "").trim();
+      const adminUsername = String(superAdminInput.username || "").trim();
+      const adminPassword = String(superAdminInput.password || "");
+      const googleCredential = String(superAdminInput.googleCredential || "").trim();
+      const firebaseIdToken = String(superAdminInput.firebaseIdToken || "").trim();
+
+      let verifiedAdmin: {
+        uid: string;
+        sub?: string;
+        email: string;
+        name: string;
+        picture: string;
+        source: "google" | "firebase" | "password";
+      } | null = null;
+
+      if (provider === "firebase") {
+        if (adminAction === "keep_existing") {
+          const backupCols = req.body?.backup?.collections;
+          const hasBackupRows =
+            backupCols &&
+            typeof backupCols === "object" &&
+            Object.values(backupCols).some((v) => Array.isArray(v) && v.length > 0);
+          if (hasBackupRows) {
+            throw new Error("To restore a backup into Firebase Firestore, sign in with your Firebase Google Super Admin account.");
+          }
+          if (!firebaseLive || firebaseLive.existingSuperAdminCount <= 0) {
+            throw new Error("No existing Super Admin was found in this Firebase project. Sign in with Google to create the initial Super Admin.");
+          }
+          const reqOrigin = String(req.headers.origin || "").trim().replace(/\/+$/, "");
+          saveRuntimeInstallConfig({
+            installed: true,
+            provider: "firebase",
+            firebaseConfig,
+            googleClientId,
+            allowedOrigins: [
+              ...(Array.isArray(existingCfg.allowedOrigins) ? existingCfg.allowedOrigins : []),
+              ...(reqOrigin && /^https?:\/\//i.test(reqOrigin) ? [reqOrigin] : []),
+            ],
+            installedAt: new Date().toISOString(),
+            installedByEmail: firebaseLive.existingBootstrapEmail || "",
+          });
+          await resetMirrorOnDatabaseSwitch();
+          await getSqliteMirrorDb().catch(() => {});
+          return res.json({
+            ok: true,
+            provider: "firebase",
+            installed: true,
+            keptExistingSuperAdmin: true,
+            sessionToken: "",
+            googleClientId,
+            firebaseConfig,
+          });
+        }
+
+        if (!firebaseIdToken || !firebaseConfig) {
+          throw new Error("Authenticate the Super Admin with Firebase Google Sign-In first.");
+        }
+        const decoded = await getFirebaseAdminAuth(firebaseConfig.projectId).verifyIdToken(firebaseIdToken);
+        if (!decoded.email) throw new Error("Verified Firebase account has no email.");
+        verifiedAdmin = {
+          uid: decoded.uid,
+          email: decoded.email.toLowerCase(),
+          name: adminName || decoded.name || decoded.email.split("@")[0],
+          picture: decoded.picture || "",
+          source: "firebase",
+        };
+        const reqOrigin = String(req.headers.origin || "").trim().replace(/\/+$/, "");
+        saveRuntimeInstallConfig({
+          installed: true,
+          provider: "firebase",
+          firebaseConfig,
+          googleClientId,
+          allowedOrigins: [
+            ...(Array.isArray(existingCfg.allowedOrigins) ? existingCfg.allowedOrigins : []),
+            ...(reqOrigin && /^https?:\/\//i.test(reqOrigin) ? [reqOrigin] : []),
+          ],
+          installedAt: new Date().toISOString(),
+          installedByEmail: verifiedAdmin.email,
+        });
+        await resetMirrorOnDatabaseSwitch();
+        await getSqliteMirrorDb().catch(() => {});
+        return res.json({
+          ok: true,
+          provider: "firebase",
+          installed: true,
+          googleClientId,
+          firebaseConfig,
+        });
+      }
+
+      if (adminAction === "keep_existing") {
+        verifiedAdmin = null;
+      } else if (googleCredential && googleClientId) {
+        const g = await verifyGoogleCredential(googleCredential, googleClientId);
+        verifiedAdmin = {
+          uid: g.uid,
+          sub: g.sub,
+          email: g.email,
+          name: adminName || g.name,
+          picture: g.picture,
+          source: "google",
+        };
+      } else if (firebaseIdToken && firebaseConfig) {
+        const decoded = await getFirebaseAdminAuth(firebaseConfig.projectId).verifyIdToken(firebaseIdToken);
+        if (!decoded.email) throw new Error("Verified Firebase account has no email.");
+        verifiedAdmin = {
+          uid: decoded.uid,
+          email: decoded.email.toLowerCase(),
+          name: adminName || decoded.name || decoded.email.split("@")[0],
+          picture: decoded.picture || "",
+          source: "firebase",
+        };
+      } else if (adminAction === "update_existing") {
+        if (!adminEmail || !adminEmail.includes("@")) {
+          throw new Error("Enter the email address of the existing Super Admin account to update.");
+        }
+        if (adminPassword && adminPassword.length < 8) {
+          throw new Error("New Super Admin password must be at least 8 characters.");
+        }
+        verifiedAdmin = {
+          uid: "",
+          email: adminEmail,
+          name: adminName,
+          picture: "",
+          source: "password",
+        };
+      } else {
+        if (adminAction === "replace_unknown" && !confirmDeleteUnknownSuperAdmins) {
+          throw new Error("Confirm deletion of unknown existing Super Admin accounts before replacing them.");
+        }
+        if (!adminEmail || !adminEmail.includes("@")) {
+          throw new Error("Enter a valid Super Admin email address.");
+        }
+        if (adminPassword.length < 8) {
+          throw new Error("Super Admin password must be at least 8 characters.");
+        }
+        verifiedAdmin = {
+          uid: `sa_${crypto.randomBytes(10).toString("hex")}`,
+          email: adminEmail,
+          name: adminName || adminEmail.split("@")[0],
+          picture: "",
+          source: "password",
+        };
+      }
+      if (adminAction === "replace_unknown" && !confirmDeleteUnknownSuperAdmins) {
+        throw new Error("Confirm deletion of unknown existing Super Admin accounts before replacing them.");
+      }
+
+      // Stage un-locked config temporarily so schema/transaction helpers target the chosen DB;
+      // permanently lock installed=true ONLY after transaction succeeds.
+      saveRuntimeInstallConfig({
+        installed: false,
+        provider,
+        connectionUrl,
+        ssl,
+        supabaseUrl,
+        supabaseAnonKey,
+        firebaseConfig,
+        googleClientId,
+        allowedOrigins: existingCfg.allowedOrigins,
+      });
+      tempRuntimeSaved = true;
+      await resetMirrorOnDatabaseSwitch();
+      await ensureNeonSchema();
+
+      const backupCollections = req.body?.backup?.collections;
+      const backupMode = req.body?.backup?.mode === "replace" ? "replace" : "merge";
+
+      // Build effective post-restore users map in memory before writing anything,
+      // so validation errors reject cleanly without leaving the installer half-locked.
+      const existingDbUsers = await queryCollectionRows("users", []);
+      const effectiveUsers = new Map<string, Record<string, unknown>>();
+      if (!(backupCollections && typeof backupCollections === "object" && backupMode === "replace")) {
+        for (const row of existingDbUsers) {
+          effectiveUsers.set(row.id, { ...(row.data || {}), uid: row.data?.uid || row.id });
+        }
+      }
+      if (backupCollections && typeof backupCollections === "object" && Array.isArray(backupCollections.users)) {
+        for (const rawRow of backupCollections.users) {
+          if (!rawRow || typeof rawRow !== "object") continue;
+          const docObj = rawRow as Record<string, unknown>;
+          const rawId = typeof docObj.id === "string" ? docObj.id.trim() : String(docObj.id || "").trim();
+          const docId = rawId || String(docObj.uid || "").trim();
+          if (!docId) continue;
+          const copy = { ...docObj };
+          delete copy.id;
+          if (!copy.uid) copy.uid = docId;
+          effectiveUsers.set(docId, copy);
+        }
+      }
+
+      const existingSuperAdmins = Array.from(effectiveUsers.entries()).filter(
+        ([, userData]) => String(userData.role || "").toLowerCase() === "super_admin",
+      );
+
+      let matchedExistingSa: { id: string; data: Record<string, unknown> } | null = null;
+      if (adminAction === "keep_existing") {
+        if (existingSuperAdmins.length === 0) {
+          throw new Error(
+            "No existing Super Admin account was found in the database or backup. Choose 'Update / Reset Existing Super Admin' or 'Create New Super Admin'.",
+          );
+        }
+        const preferred =
+          existingSuperAdmins.find(([, u]) => String(u.status || "").toLowerCase() === "approved") ||
+          existingSuperAdmins[0];
+        matchedExistingSa = { id: preferred[0], data: preferred[1] };
+      } else if (adminAction === "update_existing") {
+        const targetEmail = verifiedAdmin!.email;
+        const foundSa = existingSuperAdmins.find(
+          ([, u]) => String(u.email || "").trim().toLowerCase() === targetEmail,
+        );
+        if (!foundSa) {
+          const nonAdminMatch = Array.from(effectiveUsers.values()).find(
+            (u) => String(u.email || "").trim().toLowerCase() === targetEmail,
+          );
+          if (nonAdminMatch) {
+            throw new Error(
+              "That email belongs to a staff account, not a Super Admin. Enter the existing Super Admin email or create a new Super Admin.",
+            );
+          }
+          throw new Error(
+            "No existing Super Admin matches that email address. Double-check the email or choose 'Create New Super Admin'.",
+          );
+        }
+        const [, existingSaData] = foundSa;
+        if (
+          verifiedAdmin!.source === "password" &&
+          !adminPassword &&
+          !existingSaData.passwordHash &&
+          !existingSaData.googleSub
+        ) {
+          throw new Error(
+            "This Super Admin account does not have a password or Google link yet. Enter a new password (min. 8 characters) or link Google to proceed.",
+          );
+        }
+        matchedExistingSa = { id: foundSa[0], data: existingSaData };
+      }
+
+      const existingBootstrapRow =
+        backupMode === "replace" || adminAction === "replace_unknown"
+          ? { exists: false, data: null }
+          : await getDocumentRow("systemSettings", "bootstrap");
+      const restoredCounts: Record<string, number> = {};
+      let deletedUnknownSuperAdmins = 0;
+      let finalUid = matchedExistingSa?.id || verifiedAdmin?.uid || "";
+
+      await runInSqlTransaction(async (tx) => {
+        if (backupCollections && typeof backupCollections === "object") {
+          if (backupMode === "replace") {
+            for (const colName of Object.keys(backupCollections)) {
+              if (!COLLECTION_TABLE_MAP[colName]) continue;
+              await deleteCollectionRowsWithTx(tx, colName);
+            }
+          }
+          for (const [colName, rows] of Object.entries(backupCollections)) {
+            if (!COLLECTION_TABLE_MAP[colName] || !Array.isArray(rows)) continue;
+            const batchItems: Array<{ docId: string; data: Record<string, unknown> }> = [];
+            for (const row of rows) {
+              if (!row || typeof row !== "object") continue;
+              const docObj = row as Record<string, unknown>;
+              const rawId = typeof docObj.id === "string" ? docObj.id.trim() : String(docObj.id || "").trim();
+              const docId = rawId || generateDocId();
+              const payload = { ...docObj };
+              delete payload.id;
+              if (colName === "users") {
+                if (
+                  adminAction === "replace_unknown" &&
+                  String(payload.role || "").toLowerCase() === "super_admin"
+                ) {
+                  continue;
+                }
+                if (!payload.uid) payload.uid = docId;
+                if (
+                  adminAction === "create_new" &&
+                  verifiedAdmin &&
+                  String(payload.email || "").toLowerCase() === verifiedAdmin.email &&
+                  verifiedAdmin.source === "password"
+                ) {
+                  finalUid = docId;
+                }
+              }
+              if (colName === "accessTokens" && !payload.code) {
+                payload.code = docId;
+              }
+              batchItems.push({ docId, data: payload });
+            }
+            if (batchItems.length > 0) {
+              await upsertBatchDirectWithTx(tx, colName, batchItems);
+            }
+            restoredCounts[colName] = batchItems.length;
+          }
+        }
+
+        if (adminAction === "replace_unknown") {
+          for (const [saId] of existingSuperAdmins) {
+            if (saId === finalUid) continue;
+            await deleteDocumentWithTx(tx, "users", saId);
+            deletedUnknownSuperAdmins += 1;
+          }
+        }
+
+        const nowMs = Date.now();
+        const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
+
+        if (adminAction === "keep_existing" && matchedExistingSa) {
+          const saEmail = String(matchedExistingSa.data.email || "").trim().toLowerCase();
+          if (!existingBootstrapRow.exists && !(backupCollections?.systemSettings && restoredCounts.systemSettings)) {
+            await upsertDocumentWithTx(
+              tx,
+              "systemSettings",
+              "bootstrap",
+              {
+                installed: true,
+                provider,
+                firstSuperAdminUid: matchedExistingSa.id,
+                firstSuperAdminEmail: saEmail,
+                createdAt: nowObj,
+                updatedAt: nowObj,
+              },
+              "merge",
+            );
+          }
+          return;
+        }
+
+        if (adminAction === "update_existing" && matchedExistingSa && verifiedAdmin) {
+          finalUid = matchedExistingSa.id;
+          const prev = matchedExistingSa.data;
+          const updatePayload: Record<string, unknown> = {
+            uid: finalUid,
+            name: adminName || verifiedAdmin.name || String(prev.name || verifiedAdmin.email.split("@")[0]),
+            username: adminUsername || String(prev.username || verifiedAdmin.email.split("@")[0]),
+            email: verifiedAdmin.email,
+            role: "super_admin",
+            status: "approved",
+            schoolId: null,
+            selectedYear: Number(prev.selectedYear || new Date().getFullYear()),
+            bootstrappedSuperAdmin: true,
+            createdAt: prev.createdAt || nowObj,
+            approvedAt: prev.approvedAt || nowObj,
+            lastLoginAt: nowObj,
+            updatedAt: nowObj,
+          };
+          if (adminPassword) {
+            updatePayload.passwordHash = hashPassword(adminPassword);
+            if (!prev.authProvider) {
+              updatePayload.authProvider = "password";
+            }
+          }
+          if (verifiedAdmin.source === "google") {
+            if (verifiedAdmin.sub) updatePayload.googleSub = verifiedAdmin.sub;
+            if (verifiedAdmin.picture) updatePayload.photoURL = verifiedAdmin.picture;
+            updatePayload.emailVerified = true;
+            updatePayload.authProvider = prev.passwordHash ? String(prev.authProvider || "google") : "google";
+          } else if (verifiedAdmin.picture) {
+            updatePayload.photoURL = verifiedAdmin.picture;
+          }
+
+          await upsertDocumentWithTx(tx, "users", finalUid, updatePayload, "merge");
+          await upsertDocumentWithTx(
+            tx,
+            "systemSettings",
+            "bootstrap",
+            {
+              installed: true,
+              provider,
+              firstSuperAdminUid: finalUid,
+              firstSuperAdminEmail: verifiedAdmin.email,
+              createdAt: existingBootstrapRow.data?.createdAt || prev.createdAt || nowObj,
+              updatedAt: nowObj,
+            },
+            "merge",
+          );
+          return;
+        }
+
+        if (verifiedAdmin) {
+          const passwordHash = adminPassword ? hashPassword(adminPassword) : undefined;
+          const userPayload: Record<string, unknown> = {
+            uid: finalUid,
+            name: verifiedAdmin.name,
+            username: adminUsername || verifiedAdmin.email.split("@")[0],
+            email: verifiedAdmin.email,
+            photoURL: verifiedAdmin.picture || "",
+            ...(verifiedAdmin.sub ? { googleSub: verifiedAdmin.sub, emailVerified: true } : {}),
+            role: "super_admin",
+            status: "approved",
+            schoolId: null,
+            selectedYear: new Date().getFullYear(),
+            bootstrappedSuperAdmin: true,
+            authProvider: verifiedAdmin.source,
+            createdAt: nowObj,
+            approvedAt: nowObj,
+            lastLoginAt: nowObj,
+          };
+          if (passwordHash) {
+            userPayload.passwordHash = passwordHash;
+          }
+          await upsertDocumentWithTx(tx, "users", finalUid, userPayload, "merge");
+          await upsertDocumentWithTx(
+            tx,
+            "systemSettings",
+            "bootstrap",
+            {
+              installed: true,
+              provider,
+              firstSuperAdminUid: finalUid,
+              firstSuperAdminEmail: verifiedAdmin.email,
+              createdAt: existingBootstrapRow.data?.createdAt || nowObj,
+              updatedAt: nowObj,
+            },
+            adminAction === "replace_unknown" ? "set" : "merge",
+          );
+        }
+      });
+
+      const finalAdminEmail =
+        adminAction === "keep_existing"
+          ? String(matchedExistingSa?.data?.email || "").trim().toLowerCase()
+          : verifiedAdmin?.email || adminEmail || "";
+      const finalAdminName =
+        adminAction === "update_existing"
+          ? adminName || verifiedAdmin?.name || String(matchedExistingSa?.data?.name || "Super Admin")
+          : verifiedAdmin?.name || "";
+      const finalAdminPicture =
+        verifiedAdmin?.picture || String(matchedExistingSa?.data?.photoURL || "");
+
+      const requestOrigin = String(req.headers.origin || "").trim().replace(/\/+$/, "");
+      const mergedAllowedOrigins = [
+        ...(Array.isArray(existingCfg.allowedOrigins) ? existingCfg.allowedOrigins : []),
+        ...(requestOrigin && /^https?:\/\//i.test(requestOrigin) ? [requestOrigin] : []),
+      ];
+
+      saveRuntimeInstallConfig({
+        installed: true,
+        provider,
+        connectionUrl,
+        ssl,
+        supabaseUrl,
+        supabaseAnonKey,
+        firebaseConfig,
+        googleClientId,
+        allowedOrigins: mergedAllowedOrigins,
+        installedAt: new Date().toISOString(),
+        installedByEmail: finalAdminEmail,
+      });
+
+      await syncPrimaryAndMirror({ reason: "install" }).catch(() => {});
+
+      const sessionToken =
+        adminAction !== "keep_existing" && verifiedAdmin
+          ? signSessionToken({
+              uid: finalUid,
+              email: verifiedAdmin.email,
+              name: finalAdminName,
+              picture: finalAdminPicture,
+              authSource: verifiedAdmin.source === "google" ? "google_oauth" : "password",
+            })
+          : "";
+
+      return res.json({
+        ok: true,
+        provider,
+        installed: true,
+        keptExistingSuperAdmin: adminAction === "keep_existing",
+        updatedExistingSuperAdmin: adminAction === "update_existing",
+        deletedUnknownSuperAdmins,
+        uid: adminAction === "keep_existing" ? "" : finalUid,
+        email: adminAction === "keep_existing" ? "" : finalAdminEmail,
+        displayName: adminAction === "keep_existing" ? "" : finalAdminName,
+        photoURL: adminAction === "keep_existing" ? "" : finalAdminPicture,
+        sessionToken,
+        restoredCounts,
+        googleClientId,
+      });
+    } catch (err: unknown) {
+      if (tempRuntimeSaved) {
+        saveRuntimeInstallConfig({
+          installed: false,
+          provider: existingCfg.provider || "none",
+          connectionUrl: existingCfg.connectionUrl,
+          ssl: existingCfg.ssl,
+          supabaseUrl: existingCfg.supabaseUrl,
+          supabaseAnonKey: existingCfg.supabaseAnonKey,
+          googleClientId: existingCfg.googleClientId || "",
+          firebaseConfig: existingCfg.firebaseConfig || null,
+          allowedOrigins: existingCfg.allowedOrigins,
+        });
+      }
+      const message = err instanceof Error ? err.message : "Installation failed.";
+      console.error("Install complete error:", err);
+      return res.status(400).json({ ok: false, error: message });
+    }
+  });
+
+  app.post("/api/auth/google-session", async (req: Request, res: Response) => {
+    try {
+      const cfg = loadRuntimeInstallConfig();
+      const clientId = String(cfg.googleClientId || "").trim();
+      if (!clientId) {
+        return res.status(400).json({ error: "Google Cloud OAuth Client ID is not configured." });
+      }
+      const credential = String(req.body?.credential || "").trim();
+      const verified = await verifyGoogleCredential(credential, clientId);
+
+      if (!isSqlMode()) {
+        const token = signSessionToken({
+          uid: verified.uid,
+          email: verified.email,
+          name: verified.name,
+          picture: verified.picture,
+          authSource: "google_oauth",
+        });
+        return res.json({ token, user: verified });
+      }
+
+      await ensureNeonSchema();
+      const allUsers = await queryCollectionRows("users", []);
+      let targetUid = verified.uid;
+      let existingUser = allUsers.find((u) => u.id === verified.uid);
+      if (!existingUser) {
+        existingUser = allUsers.find(
+          (u) => String(u.data?.email || "").toLowerCase() === verified.email,
+        );
+        if (existingUser) targetUid = existingUser.id;
+      }
+
+      let finalProfile: Record<string, unknown>;
+      const nowMs = Date.now();
+      const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
+      const deadlineMs = nowMs + 5 * 60 * 1000;
+      const deadlineObj = { __type: "timestamp", iso: new Date(deadlineMs).toISOString(), ms: deadlineMs };
+      let isNewRegistration = false;
+      let isFirstBootstrap = false;
+
+      if (!existingUser) {
+        isNewRegistration = true;
+        const bootstrapRow = await getDocumentRow("systemSettings", "bootstrap");
+        const isFirst = !bootstrapRow.exists && allUsers.length === 0;
+        isFirstBootstrap = isFirst;
+        finalProfile = await runInSqlTransaction(async (tx) => {
+          const created = await upsertDocumentWithTx(
+            tx,
+            "users",
+            targetUid,
+            {
+              uid: targetUid,
+              name: verified.name,
+              username: verified.email.split("@")[0],
+              email: verified.email,
+              photoURL: verified.picture,
+              googleSub: verified.sub,
+              emailVerified: true,
+              role: isFirst ? "super_admin" : "staff",
+              status: isFirst ? "approved" : "pending_token",
+              schoolId: null,
+              selectedYear: new Date().getFullYear(),
+              bootstrappedSuperAdmin: isFirst,
+              authProvider: "google",
+              createdAt: nowObj,
+              lastLoginAt: nowObj,
+              ...(isFirst ? { approvedAt: nowObj } : { tokenDeadlineAt: deadlineObj }),
+            },
+            "set",
+          );
+          if (isFirst) {
+            await upsertDocumentWithTx(
+              tx,
+              "systemSettings",
+              "bootstrap",
+              {
+                installed: true,
+                firstSuperAdminUid: targetUid,
+                firstSuperAdminEmail: verified.email,
+                createdAt: nowObj,
+              },
+              "set",
+            );
+          }
+          return created;
+        });
+      } else {
+        const existingData = existingUser.data || {};
+        const existingDeadlineMs = Number((existingData.tokenDeadlineAt as Record<string, unknown> | undefined)?.ms || 0);
+        const needsPendingDeadline =
+          existingData.status === "pending_token" && (!existingData.tokenDeadlineAt || (existingDeadlineMs > 0 && existingDeadlineMs <= nowMs));
+        const updatePayload: Record<string, unknown> = {
+          name: existingData.name || verified.name,
+          username: existingData.username || verified.email.split("@")[0],
+          photoURL: verified.picture || existingData.photoURL || "",
+          googleSub: verified.sub,
+          emailVerified: true,
+          authProvider: existingData.authProvider || "google",
+          lastLoginAt: nowObj,
+        };
+        if (needsPendingDeadline) {
+          updatePayload.tokenDeadlineAt = deadlineObj;
+        }
+        finalProfile = await runInSqlTransaction((tx) =>
+          upsertDocumentWithTx(tx, "users", targetUid, updatePayload, "merge"),
+        );
+      }
+
+      if (isNewRegistration) {
+        broadcastCollectionUpdates(isFirstBootstrap ? ["users", "systemSettings"] : ["users"]);
+      }
+
+      const token = signSessionToken({
+        uid: targetUid,
+        email: verified.email,
+        name: String(finalProfile.name || verified.name),
+        picture: String(finalProfile.photoURL || verified.picture || ""),
+        authSource: "google_oauth",
+      });
+
+      return res.json({
+        token,
+        user: {
+          uid: targetUid,
+          email: verified.email,
+          displayName: String(finalProfile.name || verified.name),
+          photoURL: String(finalProfile.photoURL || verified.picture || ""),
+          providerData: [{ providerId: "google.com" }],
+        },
+        profile: sanitizeUserDoc(finalProfile),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Google Sign-In failed.";
+      return res.status(401).json({ error: message });
+    }
+  });
+
+  app.post("/api/auth/password-login", async (req: Request, res: Response) => {
+    if (!isSqlMode()) {
+      return res.status(400).json({ error: "Password endpoint is active only for SQL databases." });
+    }
+    try {
+      await ensureNeonSchema();
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      if (!email || !password) {
+        return res.status(400).json({ error: "Email and password are required." });
+      }
+      const matches = await queryCollectionRows("users", [{ field: "email", op: "==", value: email }]);
+      const verifiable = matches
+        .filter((row) => {
+          const storedHash = String(row.data?.passwordHash || "");
+          return Boolean(storedHash && verifyPassword(password, storedHash));
+        })
+        .sort((a, b) => {
+          const aRank = (a.data?.role === "super_admin" ? 0 : 2) + (a.data?.status === "approved" ? 0 : 1);
+          const bRank = (b.data?.role === "super_admin" ? 0 : 2) + (b.data?.status === "approved" ? 0 : 1);
+          return aRank - bRank;
+        });
+
+      const userRow = verifiable[0];
+      if (!userRow) {
+        return res.status(401).json({ error: "The email or password you entered is incorrect." });
+      }
+
+      const nowMs = Date.now();
+      const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
+      const updatePatch: Record<string, unknown> = { lastLoginAt: nowObj };
+      if (userRow.data?.status === "pending_token" && !userRow.data?.tokenDeadlineAt) {
+        const deadlineMs = nowMs + 5 * 60 * 1000;
+        updatePatch.tokenDeadlineAt = { __type: "timestamp", iso: new Date(deadlineMs).toISOString(), ms: deadlineMs };
+      }
+      const updated = await runInSqlTransaction((tx) =>
+        upsertDocumentWithTx(tx, "users", userRow.id, updatePatch, "merge"),
+      );
+
+      const token = signSessionToken({
+        uid: userRow.id,
+        email,
+        name: String(updated.name || email.split("@")[0]),
+        authSource: "password",
+      });
+
+      return res.json({
+        token,
+        user: {
+          uid: userRow.id,
+          email,
+          displayName: String(updated.name || email.split("@")[0]),
+          photoURL: String(updated.photoURL || ""),
+          providerData: [{ providerId: "password" }],
+        },
+        profile: sanitizeUserDoc(updated),
+      });
+    } catch (err) {
+      console.error("SQL password login error:", err);
+      return res.status(500).json({ error: "Sign-in failed." });
+    }
+  });
+
+  app.post("/api/auth/firebase-password-login", async (req: Request, res: Response) => {
+    try {
+      const idToken = String(req.body?.idToken || "").trim();
+      const rawPassword = typeof req.body?.password === "string" ? req.body.password : "";
+      if (!idToken) {
+        return res.status(400).json({ error: "Firebase ID token is required." });
+      }
+
+      const adminAuth = getFirebaseAdminAuth();
+      const decoded = await adminAuth.verifyIdToken(idToken);
+      const email = String(decoded.email || "").trim().toLowerCase();
+      if (!email) {
+        return res.status(401).json({ error: "Firebase account does not include an email address." });
+      }
+
+      const signInProvider = decoded.firebase?.sign_in_provider || "password";
+      const displayName = String(decoded.name || email.split("@")[0] || "User");
+      const picture = String(decoded.picture || "");
+
+      if (!isSqlMode()) {
+        const token = signSessionToken({
+          uid: decoded.uid,
+          email,
+          name: displayName,
+          picture,
+          authSource: signInProvider === "google.com" ? "google_oauth" : "password",
+        });
+        return res.json({
+          token,
+          user: {
+            uid: decoded.uid,
+            email,
+            displayName,
+            photoURL: picture,
+            providerData: [{ providerId: signInProvider }],
+          },
+        });
+      }
+
+      await ensureNeonSchema();
+      const allUsers = await queryCollectionRows("users", []);
+      const emailMatches = allUsers
+        .filter((u) => String(u.data?.email || "").trim().toLowerCase() === email)
+        .sort((a, b) => {
+          const aScore =
+            (a.data?.role === "super_admin" ? 0 : 10) +
+            (a.data?.status === "approved" ? 0 : 5) +
+            (a.id === decoded.uid ? 0 : 1);
+          const bScore =
+            (b.data?.role === "super_admin" ? 0 : 10) +
+            (b.data?.status === "approved" ? 0 : 5) +
+            (b.id === decoded.uid ? 0 : 1);
+          return aScore - bScore;
+        });
+
+      const existingUser = emailMatches[0] || allUsers.find((u) => u.id === decoded.uid) || null;
+      const targetUid = existingUser ? existingUser.id : decoded.uid;
+
+      const nowMs = Date.now();
+      const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
+      const deadlineMs = nowMs + 5 * 60 * 1000;
+      const deadlineObj = { __type: "timestamp", iso: new Date(deadlineMs).toISOString(), ms: deadlineMs };
+
+      let finalProfile: Record<string, unknown>;
+      let isNewRegistration = false;
+
+      if (!existingUser) {
+        isNewRegistration = true;
+        finalProfile = await runInSqlTransaction((tx) =>
+          upsertDocumentWithTx(
+            tx,
+            "users",
+            targetUid,
+            {
+              uid: targetUid,
+              firebaseUid: decoded.uid,
+              name: displayName,
+              username: email.split("@")[0],
+              email,
+              photoURL: picture,
+              emailVerified: Boolean(decoded.email_verified),
+              role: "staff",
+              status: "pending_token",
+              schoolId: null,
+              selectedYear: new Date().getFullYear(),
+              authProvider: signInProvider === "google.com" ? "google" : "password",
+              ...(rawPassword.length >= 6 ? { passwordHash: hashPassword(rawPassword) } : {}),
+              createdAt: nowObj,
+              lastLoginAt: nowObj,
+              tokenDeadlineAt: deadlineObj,
+            },
+            "set",
+          ),
+        );
+      } else {
+        const existingData = existingUser.data || {};
+        const updatePayload: Record<string, unknown> = {
+          firebaseUid: decoded.uid,
+          lastLoginAt: nowObj,
+        };
+        if (picture && !existingData.photoURL) {
+          updatePayload.photoURL = picture;
+        }
+        if (existingData.status === "pending_token" && !existingData.tokenDeadlineAt) {
+          updatePayload.tokenDeadlineAt = deadlineObj;
+        }
+        if (rawPassword.length >= 6 && (signInProvider === "password" || !existingData.passwordHash)) {
+          updatePayload.passwordHash = hashPassword(rawPassword);
+        }
+        finalProfile = await runInSqlTransaction((tx) =>
+          upsertDocumentWithTx(tx, "users", targetUid, updatePayload, "merge"),
+        );
+      }
+
+      if (isNewRegistration) {
+        broadcastCollectionUpdates(["users"]);
+      }
+
+      const token = signSessionToken({
+        uid: targetUid,
+        email,
+        name: String(finalProfile.name || displayName),
+        picture: String(finalProfile.photoURL || picture),
+        authSource: signInProvider === "google.com" ? "google_oauth" : "password",
+      });
+
+      return res.json({
+        token,
+        user: {
+          uid: targetUid,
+          email,
+          displayName: String(finalProfile.name || displayName),
+          photoURL: String(finalProfile.photoURL || picture),
+          providerData: [{ providerId: signInProvider }],
+        },
+        profile: sanitizeUserDoc(finalProfile),
+      });
+    } catch (err) {
+      console.error("Firebase verified session exchange failed:", err);
+      return res.status(401).json({ error: "Firebase sign-in verification failed." });
+    }
+  });
+
+  app.post("/api/auth/password-register", async (req: Request, res: Response) => {
+    if (!isSqlMode()) {
+      return res.status(400).json({ error: "SQL database is not active." });
+    }
+    try {
+      await ensureNeonSchema();
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const password = String(req.body?.password || "");
+      const name = String(req.body?.name || "").trim();
+      const username = String(req.body?.username || "").trim();
+      if (!email || !email.includes("@")) {
+        return res.status(400).json({ error: "Enter a valid email address." });
+      }
+      if (password.length < 6) {
+        return res.status(400).json({ error: "Password must be at least 6 characters." });
+      }
+      const bootstrapRow = await getDocumentRow("systemSettings", "bootstrap");
+      if (!bootstrapRow.exists) {
+        return res.status(403).json({ error: "Complete first-time installation before registering staff accounts." });
+      }
+      const existing = await queryCollectionRows("users", [{ field: "email", op: "==", value: email }]);
+      if (existing.length > 0) {
+        return res.status(409).json({ error: "An account with this email already exists. Please sign in instead." });
+      }
+
+      const uid = `usr_${crypto.randomBytes(10).toString("hex")}`;
+      const nowMs = Date.now();
+      const deadlineMs = nowMs + 5 * 60 * 1000;
+      const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
+      const deadlineObj = { __type: "timestamp", iso: new Date(deadlineMs).toISOString(), ms: deadlineMs };
+
+      const created = await runInSqlTransaction((tx) =>
+        upsertDocumentWithTx(
+          tx,
+          "users",
+          uid,
+          {
+            uid,
+            name: name || username || email.split("@")[0],
+            username: username || email.split("@")[0],
+            email,
+            photoURL: "",
+            role: "staff",
+            status: "pending_token",
+            schoolId: null,
+            selectedYear: new Date().getFullYear(),
+            tokenDeadlineAt: deadlineObj,
+            passwordHash: hashPassword(password),
+            authProvider: "password",
+            createdAt: nowObj,
+            lastLoginAt: nowObj,
+          },
+          "set",
+        ),
+      );
+      broadcastCollectionUpdates(["users"]);
+
+      const token = signSessionToken({
+        uid,
+        email,
+        name: String(created.name || ""),
+        authSource: "password",
+      });
+
+      return res.json({
+        token,
+        user: {
+          uid,
+          email,
+          displayName: String(created.name || ""),
+          photoURL: "",
+          providerData: [{ providerId: "password" }],
+        },
+        profile: sanitizeUserDoc(created),
+      });
+    } catch (err) {
+      console.error("SQL password register error:", err);
+      return res.status(500).json({ error: "Registration failed." });
+    }
+  });
+
+  app.post("/api/auth/change-password", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isSqlMode()) {
+      return res.status(400).json({ error: "Password updates use Firebase Auth on Firebase mode." });
+    }
+    try {
+      const uid = req.authUser!.uid;
+      const currentPassword = String(req.body?.currentPassword || "");
+      const newPassword = String(req.body?.newPassword || "");
+      if (newPassword.length < 6) {
+        return res.status(400).json({ error: "New password must be at least 6 characters." });
+      }
+      const userRow = await getDocumentRow("users", uid);
+      if (!userRow.exists || !userRow.data) {
+        return res.status(404).json({ error: "Account not found." });
+      }
+      if (userRow.data.passwordHash) {
+        if (!verifyPassword(currentPassword, String(userRow.data.passwordHash))) {
+          return res.status(403).json({ error: "Current password is incorrect." });
+        }
+      }
+      await runInSqlTransaction((tx) =>
+        upsertDocumentWithTx(
+          tx,
+          "users",
+          uid,
+          { passwordHash: hashPassword(newPassword), updatedAt: { __type: "serverTimestamp" } },
+          "merge",
+        ),
+      );
+      return res.json({ ok: true });
+    } catch (err) {
+      console.error("Change password error:", err);
+      return res.status(500).json({ error: "Failed to update password." });
+    }
+  });
+
+  app.post("/api/admin/update-auth-config", requireAuth, async (req: AuthedRequest, res: Response) => {
+    const cfg = loadRuntimeInstallConfig();
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const googleClientId = String(req.body?.googleClientId ?? cfg.googleClientId ?? "").trim();
+      let firebaseConfig = cfg.firebaseConfig || null;
+      if (req.body?.firebaseConfig === null) {
+        firebaseConfig = null;
+      } else if (req.body?.firebaseConfig) {
+        firebaseConfig = validateFirebaseConfigInput(req.body.firebaseConfig);
+        await verifyFirebaseLiveConfig(firebaseConfig);
+      }
+      const saved = saveRuntimeInstallConfig({
+        ...cfg,
+        installed: true,
+        googleClientId,
+        firebaseConfig,
+      });
+      return res.json({ ok: true, install: getPublicInstallInfo(saved) });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to update auth config.";
+      return res.status(400).json({ error: message });
+    }
+  });
+
+  app.get("/api/db/status", async (_req: Request, res: Response) => {
+    const cfg = loadRuntimeInstallConfig();
+    const provider = cfg.provider;
+    if (provider === "none") {
+      return res.json({
+        provider: "none",
+        neonConfigured: false,
+        sqlConfigured: false,
+        firebaseConfigured: false,
+        schemaReady: false,
+        installed: false,
+        failoverActive: false,
+        sqliteMirrorReady: false,
+      });
+    }
+    const sqlConfigured = isSqlMode();
+    if (!sqlConfigured) {
+      await getSqliteMirrorDb().catch(() => {});
+      const fbReady = Boolean(cfg.firebaseConfig?.apiKey && cfg.firebaseConfig?.projectId);
+      return res.json({
+        provider: "firebase",
+        neonConfigured: false,
+        sqlConfigured: false,
+        firebaseConfigured: fbReady,
+        schemaReady: fbReady,
+        installed: cfg.installed,
+        failoverActive: false,
+        sqliteMirrorReady: true,
+      });
+    }
+    try {
+      await ensureNeonSchema();
+      return res.json({
+        provider,
+        neonConfigured: provider === "neon",
+        sqlConfigured: true,
+        firebaseConfigured: Boolean(cfg.firebaseConfig?.apiKey && cfg.firebaseConfig?.projectId),
+        schemaReady: true,
+        installed: cfg.installed,
+        failoverActive: isPrimaryFailoverActive(),
+        sqliteMirrorReady: true,
+      });
+    } catch (err) {
+      console.error("SQL connection check failed:", err);
+      return res.status(503).json({
+        provider,
+        neonConfigured: provider === "neon",
+        sqlConfigured: true,
+        firebaseConfigured: false,
+        schemaReady: false,
+        installed: cfg.installed,
+        failoverActive: isPrimaryFailoverActive(),
+        sqliteMirrorReady: true,
+        error: `Unable to connect to ${provider} database.`,
+      });
+    }
+  });
+
+  app.get("/api/db/events", requireAuth, async (req: AuthedRequest, res: Response) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+    res.write(`data: ${JSON.stringify({ type: "connected", at: Date.now() })}\n\n`);
+
+    const clientEntry = { res, isSuperAdmin: isAuthorizedSuperAdminRequest(req) };
+    sseClients.add(clientEntry);
+    if (clientEntry.isSuperAdmin && latestSyncProgress?.active) {
+      res.write(`data: ${JSON.stringify({ type: "sync_progress", ...latestSyncProgress })}\n\n`);
+    }
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(": ping\n\n");
+      } catch {
+        clearInterval(keepAlive);
+        sseClients.delete(clientEntry);
+      }
+    }, 25000);
+
+    req.on("close", () => {
+      clearInterval(keepAlive);
+      sseClients.delete(clientEntry);
+    });
+  });
+
+  app.post("/api/db/query", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (getActiveDbProvider() === "none") {
+      return res.status(503).json({ error: "Database is not configured." });
+    }
+    try {
+      const { collection: collectionName, filters = [] } = req.body || {};
+      if (typeof collectionName !== "string" || !COLLECTION_TABLE_MAP[collectionName]) {
+        return res.status(400).json({ error: "Invalid collection name." });
+      }
+      if (!Array.isArray(filters)) {
+        return res.status(400).json({ error: "Invalid query filters." });
+      }
+      const rows = await queryCollectionRows(collectionName, filters as QueryFilter[]);
+      const effectiveUid = req.callerProfileDocId || req.authUser!.uid;
+      const visible = filterReadableRows(
+        collectionName,
+        rows,
+        effectiveUid,
+        req.callerProfile,
+      );
+      return res.json({ docs: visible });
+    } catch (err) {
+      console.error("SQL query failed:", err);
+      const message = err instanceof Error ? err.message : "Database query failed.";
+      return res.status(500).json({ error: message || "Database query failed." });
+    }
+  });
+
+  app.post("/api/db/doc", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (getActiveDbProvider() === "none") {
+      return res.status(503).json({ error: "Database is not configured." });
+    }
+    try {
+      const { collection: collectionName, id: docId } = req.body || {};
+      if (typeof collectionName !== "string" || !COLLECTION_TABLE_MAP[collectionName]) {
+        return res.status(400).json({ error: "Invalid collection name." });
+      }
+      if (typeof docId !== "string" || !docId) {
+        return res.status(400).json({ error: "Invalid document ID." });
+      }
+      if (collectionName === "accessTokens" && !isApprovedSuperAdmin(req.callerProfile) && !isApprovedSchoolAdmin(req.callerProfile)) {
+        const ok = checkRateLimit(`token-lookup:${req.authUser!.uid}`, 25, 5 * 60 * 1000);
+        if (!ok) {
+          return res.status(429).json({ error: "Too many access token attempts. Please wait a few minutes." });
+        }
+      }
+      const effectiveUid = req.callerProfileDocId || req.authUser!.uid;
+      let row = await getDocumentRow(collectionName, docId);
+      if (
+        collectionName === "users" &&
+        !row.exists &&
+        (docId === req.authUser!.uid || docId === effectiveUid) &&
+        req.callerProfile
+      ) {
+        row = { id: effectiveUid, exists: true, data: req.callerProfile };
+      }
+      if (!canReadSingleDoc(collectionName, row.id, row.data, effectiveUid, req.callerProfile)) {
+        return res.status(403).json({ error: "Missing or insufficient permissions." });
+      }
+      const safeData =
+        collectionName === "users"
+          ? sanitizeUserDoc(row.data)
+          : collectionName === "accessTokens"
+            ? sanitizeTokenDocForCaller(row.data, req.callerProfile)
+            : row.data;
+      return res.json({ id: row.id, exists: row.exists, data: safeData });
+    } catch (err) {
+      console.error("SQL getDoc failed:", err);
+      const message = err instanceof Error ? err.message : "Database read failed.";
+      return res.status(500).json({ error: message || "Database read failed." });
+    }
+  });
+
+  app.post("/api/db/mutate", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (getActiveDbProvider() === "none") {
+      return res.status(503).json({ error: "Database is not configured." });
+    }
+    try {
+      await ensureNeonSchema();
+      const { op, collection: collectionName, id: requestedId, data = {} } = req.body || {};
+      if (typeof collectionName !== "string" || !COLLECTION_TABLE_MAP[collectionName]) {
+        return res.status(400).json({ error: "Invalid collection name." });
+      }
+      if (!["create", "set", "merge", "update", "delete"].includes(op)) {
+        return res.status(400).json({ error: "Invalid mutation operation." });
+      }
+
+      const docId = requestedId ? String(requestedId) : generateDocId();
+      const payload = typeof data === "object" && data !== null ? { ...(data as Record<string, unknown>) } : {};
+      if (collectionName === "users") {
+        delete payload.passwordHash;
+      }
+
+      await assertWriteAuthorized(
+        collectionName,
+        op,
+        op === "create" && !requestedId ? "" : docId,
+        payload,
+        req.authUser!,
+        req.callerProfile,
+        req.callerProfileDocId,
+      );
+
+      const fastRes = await runFastSqlWriteBatch([
+        {
+          op: op as FastWriteOpInput["op"],
+          collectionName,
+          docId,
+          data: payload,
+        },
+      ]);
+      const saved = fastRes.results[0]?.data ?? null;
+
+      broadcastCollectionUpdates([collectionName]);
+      return res.json({
+        id: docId,
+        data: collectionName === "users" ? sanitizeUserDoc(saved) : saved,
+        backgroundSyncQueued: isSqlMode(),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Database write failed.";
+      if (message.startsWith("Permission denied")) {
+        return res.status(403).json({ error: message });
+      }
+      if (/^Document .+ not found\.$/i.test(message)) {
+        return res.status(404).json({ error: message });
+      }
+      console.error("SQL mutate failed:", err);
+      return res.status(500).json({ error: "Database write failed." });
+    }
+  });
+
+  app.post("/api/db/batch", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (getActiveDbProvider() === "none") {
+      return res.status(503).json({ error: "Database is not configured." });
+    }
+    try {
+      await ensureNeonSchema();
+      const { operations = [] } = req.body || {};
+      if (!Array.isArray(operations) || operations.length === 0) {
+        return res.json({ committed: 0 });
+      }
+      if (operations.length > 1000) {
+        return res.status(400).json({ error: "Batch exceeds 1000 operations." });
+      }
+
+      const preparedOps: FastWriteOpInput[] = [];
+      for (const item of operations) {
+        if (!item || typeof item.collection !== "string" || !COLLECTION_TABLE_MAP[item.collection]) {
+          return res.status(400).json({ error: "Invalid collection in batch." });
+        }
+        if (!["set", "merge", "update", "delete"].includes(item.op)) {
+          return res.status(400).json({ error: "Invalid operation in batch." });
+        }
+        const docId = item.id ? String(item.id) : "";
+        const payload = typeof item.data === "object" && item.data !== null ? { ...item.data } : {};
+        if (item.collection === "users") delete payload.passwordHash;
+        await assertWriteAuthorized(
+          item.collection,
+          item.op,
+          docId,
+          payload,
+          req.authUser!,
+          req.callerProfile,
+          req.callerProfileDocId,
+        );
+        preparedOps.push({
+          op: item.op,
+          collectionName: item.collection,
+          docId: docId || generateDocId(),
+          data: payload,
+        });
+      }
+
+      const fastRes = await runFastSqlWriteBatch(preparedOps);
+
+      broadcastCollectionUpdates(fastRes.touchedCollections);
+      return res.json({
+        committed: preparedOps.length,
+        backgroundSyncQueued: isSqlMode(),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Batch commit failed.";
+      if (message.startsWith("Permission denied")) {
+        return res.status(403).json({ error: message });
+      }
+      console.error("SQL batch failed:", err);
+      return res.status(500).json({ error: "Batch database write failed." });
+    }
+  });
+
+  app.get("/api/db/bootstrap-status", async (_req: Request, res: Response) => {
+    if (!isSqlMode()) {
+      return res.json({ installed: true });
+    }
+    try {
+      const row = await getDocumentRow("systemSettings", "bootstrap");
+      return res.json({ installed: row.exists });
+    } catch (err) {
+      console.error("Bootstrap status check failed:", err);
+      return res.json({ installed: true });
+    }
+  });
+
+  app.post("/api/auth/sync-firebase-profile", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (getActiveDbProvider() === "none") {
+      return res.json({ synced: false });
+    }
+    try {
+      await ensureNeonSchema();
+      const uid = req.authUser!.uid;
+      if (req.callerProfile) {
+        return res.json({
+          synced: true,
+          id: req.callerProfileDocId || uid,
+          data: sanitizeUserDoc(req.callerProfile),
+        });
+      }
+      const existing = await getDocumentRow("users", uid);
+      if (existing.exists) {
+        return res.json({ synced: true, id: existing.id, data: sanitizeUserDoc(existing.data) });
+      }
+      const userCount = await countCollectionRows("users");
+      const bootstrapRow = await getDocumentRow("systemSettings", "bootstrap");
+      const profilePayload = typeof req.body?.profile === "object" && req.body.profile ? req.body.profile : null;
+      const bootstrapPayload = typeof req.body?.bootstrap === "object" && req.body.bootstrap ? req.body.bootstrap : null;
+
+      if (!profilePayload) {
+        return res.json({ synced: false });
+      }
+
+      const requestedRole = String(profilePayload.role || "staff");
+      const requestedStatus = String(profilePayload.status || "pending_token");
+      const canBootstrapSuper =
+        userCount === 0 &&
+        !bootstrapRow.exists &&
+        requestedRole === "super_admin" &&
+        requestedStatus === "approved";
+
+      if (!canBootstrapSuper && (requestedRole !== "staff" || requestedStatus !== "pending_token")) {
+        return res.status(403).json({ error: "Only the initial Super Admin or pending staff profile can be auto-synced on empty database." });
+      }
+
+      const saved = await runInSqlTransaction(async (tx) => {
+        const upserted = await upsertDocumentWithTx(
+          tx,
+          "users",
+          uid,
+          {
+            ...profilePayload,
+            uid,
+            email: String(req.authUser!.email || profilePayload.email || "").toLowerCase(),
+          },
+          "set",
+        );
+        if (canBootstrapSuper) {
+          await upsertDocumentWithTx(
+            tx,
+            "systemSettings",
+            "bootstrap",
+            bootstrapPayload || {
+              installed: true,
+              firstSuperAdminUid: uid,
+              firstSuperAdminEmail: String(req.authUser!.email || "").toLowerCase(),
+              migratedFromFirebase: true,
+            },
+            "set",
+          );
+        }
+        return upserted;
+      });
+
+      broadcastCollectionUpdates(["users", "systemSettings"]);
+      return res.json({ synced: true, data: sanitizeUserDoc(saved) });
+    } catch (err) {
+      console.error("Profile sync failed:", err);
+      return res.status(500).json({ error: "Failed to sync profile to SQL database." });
+    }
+  });
+
+  app.get("/api/admin/neon-schema", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    const requestedProvider = req.query.provider ? normalizeDbProvider(req.query.provider) : getActiveDbProvider();
+    return res.json({
+      provider: requestedProvider,
+      sql: getSchemaSql(requestedProvider),
+      tables: Object.entries(COLLECTION_TABLE_MAP).map(([collectionName, cfg]) => ({
+        collection: collectionName,
+        table: cfg.table,
+      })),
+    });
+  });
+
+  app.post("/api/admin/neon-init", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isSqlMode()) {
+      return res.status(400).json({ error: "No SQL database is connected yet." });
+    }
+    try {
+      await ensureNeonSchema();
+      const userCount = await countCollectionRows("users");
+      const bootstrapRow = await getDocumentRow("systemSettings", "bootstrap");
+      if ((userCount > 0 || bootstrapRow.exists) && !isAuthorizedSuperAdminRequest(req)) {
+        return res.status(403).json({ error: "Super Admin access required." });
+      }
+      const counts: Record<string, number> = {};
+      for (const colName of Object.keys(COLLECTION_TABLE_MAP)) {
+        counts[colName] = await countCollectionRows(colName);
+      }
+      return res.json({
+        ok: true,
+        provider: getActiveDbProvider(),
+        tables: Object.keys(COLLECTION_TABLE_MAP).length,
+        counts,
+      });
+    } catch (err) {
+      console.error("SQL init failed:", err);
+      return res.status(500).json({ error: "Failed to initialize SQL tables." });
+    }
+  });
+
+  app.post("/api/admin/migrate-from-firebase", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isSqlMode()) {
+      return res.status(400).json({ error: "No SQL database is connected yet." });
+    }
+    try {
+      await ensureNeonSchema();
+      const userCount = await countCollectionRows("users");
+      const bootstrapRow = await getDocumentRow("systemSettings", "bootstrap");
+      if ((userCount > 0 || bootstrapRow.exists) && !isAuthorizedSuperAdminRequest(req)) {
+        return res.status(403).json({ error: "Super Admin access required." });
+      }
+      const collections = req.body?.collections;
+      if (!collections || typeof collections !== "object") {
+        return res.status(400).json({ error: "Missing collections payload." });
+      }
+
+      const importedCounts: Record<string, number> = {};
+      await runInSqlTransaction(async (tx) => {
+        for (const [colName, rows] of Object.entries(collections)) {
+          if (!COLLECTION_TABLE_MAP[colName] || !Array.isArray(rows)) continue;
+          const batchItems: Array<{ docId: string; data: Record<string, unknown> }> = [];
+          for (const row of rows) {
+            if (!row || typeof row !== "object") continue;
+            const docObj = row as Record<string, unknown>;
+            const docId = String(docObj.id || generateDocId());
+            const payload = { ...docObj };
+            delete payload.id;
+            batchItems.push({ docId, data: payload });
+          }
+          if (batchItems.length > 0) {
+            await upsertBatchDirectWithTx(tx, colName, batchItems);
+          }
+          importedCounts[colName] = batchItems.length;
+        }
+      });
+
+      broadcastCollectionUpdates(Object.keys(importedCounts));
+      return res.json({ ok: true, provider: getActiveDbProvider(), importedCounts });
+    } catch (err) {
+      console.error("SQL migration failed:", err);
+      return res.status(500).json({ error: "Failed to migrate records into SQL database." });
+    }
+  });
+
+  app.post("/api/admin/restore-backup", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isSqlMode()) {
+      return res.status(400).json({ error: "No SQL database is connected yet." });
+    }
+    try {
+      await ensureNeonSchema();
+      const userCount = await countCollectionRows("users");
+      const bootstrapRow = await getDocumentRow("systemSettings", "bootstrap");
+      if ((userCount > 0 || bootstrapRow.exists) && !isAuthorizedSuperAdminRequest(req)) {
+        return res.status(403).json({ error: "Super Admin access required." });
+      }
+
+      const collections = req.body?.collections;
+      const mode = req.body?.mode === "replace" ? "replace" : "merge";
+      const replaceCollections = Array.isArray(req.body?.replaceCollections)
+        ? req.body.replaceCollections.filter((name: unknown): name is string => typeof name === "string" && Boolean(COLLECTION_TABLE_MAP[name]))
+        : [];
+
+      if (!collections || typeof collections !== "object") {
+        return res.status(400).json({ error: "Missing collections payload." });
+      }
+
+      const callerUid = req.authUser!.uid;
+      const restoredCounts: Record<string, number> = {};
+      const touched = new Set<string>();
+
+      await runInSqlTransaction(async (tx) => {
+        if (mode === "replace") {
+          for (const colName of replaceCollections) {
+            const preserve = colName === "users" ? [callerUid] : [];
+            await deleteCollectionRowsWithTx(tx, colName, preserve);
+            touched.add(colName);
+          }
+        }
+
+        for (const [colName, rows] of Object.entries(collections)) {
+          if (!COLLECTION_TABLE_MAP[colName] || !Array.isArray(rows)) continue;
+          const batchItems: Array<{ docId: string; data: Record<string, unknown> }> = [];
+          for (const row of rows) {
+            if (!row || typeof row !== "object") continue;
+            const docObj = row as Record<string, unknown>;
+            const rawId = typeof docObj.id === "string" ? docObj.id.trim() : String(docObj.id || "").trim();
+            const docId = rawId || generateDocId();
+            const payload = { ...docObj };
+            delete payload.id;
+            if (colName === "users" && !payload.uid) {
+              payload.uid = docId;
+            }
+            if (colName === "accessTokens" && !payload.code) {
+              payload.code = docId;
+            }
+            batchItems.push({ docId, data: payload });
+          }
+          if (batchItems.length > 0) {
+            await upsertBatchDirectWithTx(tx, colName, batchItems);
+          }
+          restoredCounts[colName] = batchItems.length;
+          touched.add(colName);
+        }
+      });
+
+      broadcastCollectionUpdates([...touched]);
+      return res.json({ ok: true, provider: getActiveDbProvider(), mode, restoredCounts });
+    } catch (err) {
+      console.error("SQL backup restore failed:", err);
+      return res.status(500).json({ error: "Failed to restore backup into SQL database." });
+    }
+  });
+
+  function isAuthorizedSuperAdminRequest(req: AuthedRequest): boolean {
+    if (req.callerProfile) {
+      return isApprovedSuperAdmin(req.callerProfile);
+    }
+    const cfg = loadRuntimeInstallConfig();
+    return Boolean(
+      cfg.provider === "firebase" &&
+        cfg.installedByEmail &&
+        req.authUser?.email?.toLowerCase() === cfg.installedByEmail.toLowerCase(),
+    );
+  }
+
+  function normalizeClientSnapshot(
+    rawSnapshot: unknown,
+  ): Record<string, Array<{ id: string; data: Record<string, unknown> }>> {
+    const cleanSnapshot: Record<string, Array<{ id: string; data: Record<string, unknown> }>> = {};
+    if (!rawSnapshot || typeof rawSnapshot !== "object") return cleanSnapshot;
+    for (const [colName, rows] of Object.entries(rawSnapshot as Record<string, unknown>)) {
+      if (!COLLECTION_TABLE_MAP[colName] || !Array.isArray(rows)) continue;
+      cleanSnapshot[colName] = rows
+        .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object"))
+        .map((r) => {
+          const id = String(r.id || generateDocId());
+          const copy = { ...r };
+          delete copy.id;
+          const keys = Object.keys(copy);
+          const unwrapped =
+            keys.length === 1 &&
+            copy.data &&
+            typeof copy.data === "object" &&
+            !Array.isArray(copy.data)
+              ? { ...(copy.data as Record<string, unknown>) }
+              : copy;
+          return { id, data: unwrapped };
+        });
+    }
+    return cleanSnapshot;
+  }
+
+  function normalizeResolutionMap(raw: unknown): Record<string, ConflictResolutionChoice> {
+    const out: Record<string, ConflictResolutionChoice> = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (v === "latest" || v === "external" || v === "mirror" || v === "skip") {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  app.get("/api/admin/mirror-status", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const status = await getFullMirrorSyncStatus();
+      return res.json({ ok: true, ...status });
+    } catch (err) {
+      console.error("Failed to read mirror status:", err);
+      return res.status(500).json({ error: "Failed to read SQLite backup status." });
+    }
+  });
+
+  app.post("/api/admin/sync-preview", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required to inspect database sync." });
+    }
+    try {
+      const primaryPreviewRaw = await previewPrimaryAndMirrorSync({ emitProgress: true });
+      const { primarySnapshot: preloadedPrimarySnapshot, ...primaryToBackup } = primaryPreviewRaw;
+      const status = await getFullMirrorSyncStatus();
+
+      let firestorePartner: (Awaited<ReturnType<typeof previewExternalAgainstActiveLocal>> & {
+        projectId: string;
+      }) | null = null;
+      if (req.body?.firestoreSnapshot && typeof req.body.firestoreSnapshot === "object") {
+        const cleanFs = normalizeClientSnapshot(req.body.firestoreSnapshot);
+        const fsPreview = await previewExternalAgainstActiveLocal(cleanFs, {
+          primarySnapshot: preloadedPrimarySnapshot,
+        });
+        firestorePartner = {
+          ...fsPreview,
+          projectId: status.firestoreProjectId || "",
+        };
+      }
+
+      const dbTotals = {
+        primary: primaryToBackup.available ? primaryToBackup.externalTotalRecords : 0,
+        sqlite: status.totalMirroredRecords,
+        firestore: firestorePartner ? firestorePartner.externalTotalRecords : null,
+      };
+
+      const anyPendingSync = Boolean(
+        primaryToBackup.hasDifferences || firestorePartner?.hasDifferences || status.pendingOutboxCount > 0,
+      );
+
+      return res.json({
+        ok: true,
+        status,
+        dbTotals,
+        primaryToBackup,
+        firestorePartner,
+        anyPendingSync,
+      });
+    } catch (err) {
+      console.error("Sync preview failed:", err);
+      return res.status(500).json({ error: "Failed to inspect database synchronization state." });
+    }
+  });
+
+  app.post("/api/admin/sync-execute", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required to execute database sync." });
+    }
+    try {
+      const {
+        approvePrimaryToBackup = true,
+        approveBackupToPrimary = true,
+        forceAllPrimaryToBackup = false,
+        forceAllBackupToPrimary = false,
+        primaryBackupResolutions = {},
+        firestoreSnapshot = null,
+        approveFirestoreToLocal = true,
+        approveLocalToFirestore = true,
+        firestoreWriteToPrimary,
+        firestoreWriteToSqlite,
+        forceAllFirestoreToTargets = false,
+        forceAllLocalToFirestore = false,
+        localSourceForFirestorePush,
+        firestoreLocalResolutions = {},
+      } = req.body || {};
+
+      const hasPrimarySyncWork = Boolean(
+        approvePrimaryToBackup ||
+          approveBackupToPrimary ||
+          forceAllPrimaryToBackup ||
+          forceAllBackupToPrimary ||
+          Object.keys(primaryBackupResolutions || {}).length > 0,
+      );
+
+      const primaryBackupResult = hasPrimarySyncWork
+        ? await executeApprovedPrimaryMirrorSync({
+            syncPrimaryToMirror: Boolean(approvePrimaryToBackup),
+            syncMirrorToPrimary: Boolean(approveBackupToPrimary),
+            forceAllPrimaryToMirror: Boolean(forceAllPrimaryToBackup),
+            forceAllMirrorToPrimary: Boolean(forceAllBackupToPrimary),
+            resolutions: normalizeResolutionMap(primaryBackupResolutions),
+            progressBasePct: 5,
+            progressSpanPct: firestoreSnapshot ? 40 : 90,
+          })
+        : null;
+
+      let firestoreSyncResult: {
+        copiedToLocalCount: number;
+        copiedToPrimaryCount: number;
+        copiedToSqliteCount: number;
+        updatedLocalFromConflicts: number;
+        toPushToFirestore: Array<{ collectionName: string; docId: string; data: Record<string, unknown> }>;
+      } | null = null;
+
+      if (firestoreSnapshot && typeof firestoreSnapshot === "object") {
+        const cleanFs = normalizeClientSnapshot(firestoreSnapshot);
+        const fsRes = await executeApprovedExternalIntoSqlDatabases(cleanFs, {
+          syncExternalToLocal: Boolean(approveFirestoreToLocal),
+          syncLocalToExternal: Boolean(approveLocalToFirestore),
+          writeToPrimary:
+            firestoreWriteToPrimary !== undefined ? Boolean(firestoreWriteToPrimary) : undefined,
+          writeToSqlite:
+            firestoreWriteToSqlite !== undefined ? Boolean(firestoreWriteToSqlite) : undefined,
+          forceAllExternalToTargets: Boolean(forceAllFirestoreToTargets),
+          forceAllLocalToExternal: Boolean(forceAllLocalToFirestore),
+          localSourceForExternalPush:
+            localSourceForFirestorePush === "sqlite" ? "sqlite" : "primary",
+          resolutions: normalizeResolutionMap(firestoreLocalResolutions),
+        });
+        const safePush = fsRes.toPushToExternal.map((item) => {
+          if (item.collectionName === "users") {
+            const safeData = sanitizeUserDoc(item.data) || {};
+            return { ...item, data: safeData };
+          }
+          return item;
+        });
+        firestoreSyncResult = {
+          copiedToLocalCount: fsRes.copiedToLocalCount,
+          copiedToPrimaryCount: fsRes.copiedToPrimaryCount,
+          copiedToSqliteCount: fsRes.copiedToSqliteCount,
+          updatedLocalFromConflicts: fsRes.updatedLocalFromConflicts,
+          toPushToFirestore: safePush,
+        };
+      }
+
+      const status = await getFullMirrorSyncStatus();
+      return res.json({
+        ok: true,
+        primaryBackupResult,
+        firestoreSyncResult,
+        status,
+      });
+    } catch (err) {
+      console.error("Approved database sync execution failed:", err);
+      return res.status(500).json({ error: "Failed to execute approved database synchronization." });
+    }
+  });
+
+  app.post("/api/admin/sync-databases", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const syncResult = await syncPrimaryAndMirror({ reason: "manual" });
+      const status = await getFullMirrorSyncStatus();
+      return res.json({ ...syncResult, status });
+    } catch (err) {
+      console.error("Manual database sync failed:", err);
+      return res.status(500).json({ error: "Failed to synchronize Primary DB and SQLite backup." });
+    }
+  });
+
+  app.get("/api/admin/sync-live-status", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const status = await getFullMirrorSyncStatus();
+      return res.json({
+        ok: true,
+        progress: latestSyncProgress,
+        pendingOutboxCount: status.pendingOutboxCount,
+        failoverActive: status.failoverActive,
+      });
+    } catch {
+      return res.json({ ok: true, progress: latestSyncProgress, pendingOutboxCount: 0, failoverActive: false });
+    }
+  });
+
+  app.post("/api/admin/flush-background-sync", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      await flushBackgroundPrimaryQueue();
+      const status = await getFullMirrorSyncStatus();
+      return res.json({ ok: true, status });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : "Flush failed." });
+    }
+  });
+
+  app.get("/api/admin/download-sqlite-backup", requireAuth, async (req: AuthedRequest, res: Response) => {
+    const cfg = loadRuntimeInstallConfig();
+    if (!isApprovedSuperAdmin(req.callerProfile)) {
+      const canFallbackEmail =
+        cfg.provider === "firebase" &&
+        cfg.installedByEmail &&
+        req.authUser?.email?.toLowerCase() === cfg.installedByEmail.toLowerCase();
+      if (!canFallbackEmail) {
+        return res.status(403).json({ error: "Super Admin access required." });
+      }
+    }
+    try {
+      await getSqliteMirrorDb();
+      const backupPath = getSqliteBackupFilePath();
+      flushPendingSqlitePersistsSync(backupPath);
+      if (!fs.existsSync(backupPath)) {
+        return res.status(404).json({ error: "SQLite backup file has not been initialized yet." });
+      }
+      return res.download(backupPath, "school-fees-backup.sqlite");
+    } catch (err) {
+      console.error("SQLite backup download failed:", err);
+      return res.status(500).json({ error: "Failed to prepare SQLite backup file." });
+    }
+  });
+
+  app.post("/api/admin/generate-migration-sql", requireAuth, async (req: AuthedRequest, res: Response) => {
+    const cfg = loadRuntimeInstallConfig();
+    if (!isApprovedSuperAdmin(req.callerProfile)) {
+      const canFallbackEmail =
+        cfg.provider === "firebase" &&
+        cfg.installedByEmail &&
+        req.authUser?.email?.toLowerCase() === cfg.installedByEmail.toLowerCase();
+      if (!canFallbackEmail) {
+        return res.status(403).json({ error: "Super Admin access required." });
+      }
+    }
+    try {
+      const result = generateMigrationSql({
+        dialect: req.body?.dialect,
+        defaultSchoolId: req.body?.defaultSchoolId,
+        defaultYear: req.body?.defaultYear,
+        tables: req.body?.tables,
+      });
+      return res.json({ ok: true, ...result });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to generate migration SQL.";
+      return res.status(400).json({ error: message });
+    }
+  });
+
+  app.post("/api/mirror/replicate", requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const { operations = [], snapshot } = req.body || {};
+      const mirrorOps: MirrorOp[] = [];
+
+      if (snapshot && typeof snapshot === "object") {
+        const cfg = loadRuntimeInstallConfig();
+        const isAllowedFullSnapshot =
+          isApprovedSuperAdmin(req.callerProfile) ||
+          (cfg.installedByEmail && req.authUser?.email?.toLowerCase() === cfg.installedByEmail.toLowerCase());
+        if (!isAllowedFullSnapshot) {
+          return res.status(403).json({ error: "Super Admin access required for full snapshot sync." });
+        }
+        const cleanSnapshot: Record<string, Array<{ id: string; data: Record<string, unknown> }>> = {};
+        for (const [colName, rows] of Object.entries(snapshot as Record<string, unknown>)) {
+          if (!COLLECTION_TABLE_MAP[colName] || !Array.isArray(rows)) continue;
+          cleanSnapshot[colName] = rows
+            .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object"))
+            .map((r) => {
+              const id = String(r.id || generateDocId());
+              const copy = { ...r };
+              delete copy.id;
+              return { id, data: copy };
+            });
+        }
+        const diff = await reconcileBidirectionalSnapshot(cleanSnapshot);
+        const nowIso = new Date().toISOString();
+        const nextStates: Record<string, string> = {
+          last_pull_at: nowIso,
+          last_sync_at: nowIso,
+          last_primary_ok_at: nowIso,
+          last_primary_error: "",
+        };
+        if (diff.pushedToPrimaryCount > 0) {
+          nextStates.last_push_at = nowIso;
+        }
+        await setMirrorStates(nextStates);
+        const safePushItems = diff.toPushToPrimary.map((item) => {
+          if (item.collectionName === "users") {
+            const safeData = { ...item.data };
+            delete safeData.passwordHash;
+            return { ...item, data: safeData };
+          }
+          return item;
+        });
+        return res.json({
+          ok: true,
+          upserted: diff.upsertedToMirror,
+          upsertedToMirror: diff.upsertedToMirror,
+          deleted: 0,
+          pushedToPrimaryCount: safePushItems.length,
+          toPushToPrimary: safePushItems,
+        });
+      }
+
+      if (!Array.isArray(operations) || operations.length === 0) {
+        return res.json({ ok: true, applied: 0 });
+      }
+      if (operations.length > 500) {
+        return res.status(400).json({ error: "Mirror batch exceeds 500 operations." });
+      }
+
+      for (const item of operations) {
+        if (!item || typeof item.collection !== "string" || !COLLECTION_TABLE_MAP[item.collection]) continue;
+        const docId = String(item.id || "").trim();
+        if (!docId) continue;
+        const opType = item.op === "delete" ? "delete" : item.op === "cache" ? "cache" : "upsert";
+        const payload =
+          item.data && typeof item.data === "object"
+            ? { ...(item.data as Record<string, unknown>) }
+            : {};
+        delete payload.passwordHash;
+
+        if (opType === "cache") {
+          if (!canReadSingleDoc(item.collection, docId, payload, req.authUser!.uid, req.callerProfile)) {
+            continue;
+          }
+          if (item.collection === "users" && !isApprovedSuperAdmin(req.callerProfile) && docId !== req.authUser!.uid) {
+            continue;
+          }
+          mirrorOps.push({ op: "upsert", collectionName: item.collection, docId, data: payload });
+          continue;
+        }
+
+        const writeOp = opType === "delete" ? "delete" : "set";
+        try {
+          await assertWriteAuthorized(
+            item.collection,
+            writeOp,
+            docId,
+            payload,
+            req.authUser!,
+            req.callerProfile,
+          );
+        } catch {
+          continue;
+        }
+
+        if (opType === "delete") {
+          mirrorOps.push({ op: "delete", collectionName: item.collection, docId });
+        } else {
+          mirrorOps.push({ op: "upsert", collectionName: item.collection, docId, data: payload });
+        }
+      }
+
+      if (mirrorOps.length > 0) {
+        await applyMirrorOps(mirrorOps, { queueOutbox: false });
+        const nowIso = new Date().toISOString();
+        await setMirrorStates({ last_sync_at: nowIso, last_primary_ok_at: nowIso });
+      }
+      return res.json({ ok: true, applied: mirrorOps.length });
+    } catch (err) {
+      console.error("Mirror replication failed:", err);
+      return res.status(500).json({ error: "Failed to replicate records into SQLite backup." });
+    }
+  });
+
+  app.get("/api/mirror/outbox", requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const items = await getMirrorOutboxItems(500);
+      if (isApprovedSuperAdmin(req.callerProfile)) {
+        return res.json({ items });
+      }
+      const userSchoolId = req.callerProfile?.schoolId;
+      const scoped = items.filter((item) => {
+        if (item.op === "delete_collection") return false;
+        const targetSchool = item.payload?.schoolId;
+        return Boolean(userSchoolId && targetSchool && targetSchool === userSchoolId);
+      });
+      return res.json({ items: scoped });
+    } catch (err) {
+      console.error("Failed to fetch mirror outbox:", err);
+      return res.status(500).json({ error: "Failed to load pending sync queue." });
+    }
+  });
+
+  app.post("/api/mirror/ack-outbox", requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const rawSeqs = Array.isArray(req.body?.seqs)
+        ? req.body.seqs.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0)
+        : [];
+      if (!rawSeqs.length) {
+        return res.json({ ok: true, acked: 0 });
+      }
+      let allowedSeqs = rawSeqs;
+      if (!isApprovedSuperAdmin(req.callerProfile)) {
+        const userSchoolId = req.callerProfile?.schoolId;
+        if (!userSchoolId) {
+          return res.status(403).json({ error: "Permission denied acknowledging sync outbox." });
+        }
+        const items = await getMirrorOutboxItems(500);
+        const ownedSet = new Set(
+          items
+            .filter((item) => item.op !== "delete_collection" && item.payload?.schoolId === userSchoolId)
+            .map((item) => item.seq),
+        );
+        allowedSeqs = rawSeqs.filter((seq: number) => ownedSet.has(seq));
+      }
+      if (allowedSeqs.length > 0) {
+        await deleteMirrorOutboxSeqs(allowedSeqs);
+        const nowIso = new Date().toISOString();
+        await setMirrorStates({ last_push_at: nowIso, last_sync_at: nowIso });
+      }
+      return res.json({ ok: true, acked: allowedSeqs.length });
+    } catch (err) {
+      console.error("Failed to acknowledge mirror outbox:", err);
+      return res.status(500).json({ error: "Failed to acknowledge synced queue items." });
+    }
+  });
+
+  type DeployZipArchiveName =
+    | "school-fees-server.zip"
+    | "school-fees-backend.zip"
+    | "school-fees-frontend.zip";
+
+  function sanitizeDeployZipName(filename = "school-fees-server.zip"): DeployZipArchiveName {
+    if (filename === "school-fees-backend.zip") return "school-fees-backend.zip";
+    if (filename === "school-fees-frontend.zip") return "school-fees-frontend.zip";
+    return "school-fees-server.zip";
+  }
+
+  function resolveDeployZipPath(filename = "school-fees-server.zip"): string | null {
+    const safeName = sanitizeDeployZipName(filename);
+    const candidates = [
+      path.resolve(process.cwd(), "deploy", safeName),
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "deploy", safeName),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || null;
+  }
+
+  async function handleDeployZipDownload(req: AuthedRequest, res: Response, filename = "school-fees-server.zip") {
+    const cfg = loadRuntimeInstallConfig();
+    if (cfg.installed) {
+      const ticketParam = typeof req.query?.ticket === "string" ? req.query.ticket.trim() : "";
+      const validTicket = ticketParam ? verifyDeployDownloadTicket(ticketParam) : null;
+      if (!validTicket) {
+        const header = req.headers.authorization || "";
+        if (!header.startsWith("Bearer ")) {
+          return res.status(401).json({ error: "Unauthorized: Super Admin sign-in or download ticket required." });
+        }
+        const token = header.slice("Bearer ".length).trim();
+        if (!token) {
+          return res.status(401).json({ error: "Unauthorized: empty auth token." });
+        }
+        try {
+          const caller = await verifyIncomingToken(token);
+          req.authUser = caller;
+          try {
+            const userRow = await getDocumentRow("users", caller.uid);
+            req.callerProfile = userRow.exists ? userRow.data : null;
+          } catch {
+            req.callerProfile = null;
+          }
+          if (!isAuthorizedSuperAdminRequest(req)) {
+            return res.status(403).json({ error: "Super Admin access required." });
+          }
+        } catch {
+          return res.status(401).json({ error: "Unauthorized: invalid or expired auth token." });
+        }
+      }
+    }
+
+    const downloadName = sanitizeDeployZipName(filename);
+    const found = resolveDeployZipPath(downloadName);
+    if (!found) {
+      return res.status(404).json({ error: "Deployment archive not found. Build with npm run build && npm run package:deploy." });
+    }
+    return res.download(found, downloadName);
+  }
+
+  app.post("/api/download/deploy-zip-ticket", requireAuth, (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    if (!resolveDeployZipPath()) {
+      return res.status(404).json({ error: "Deployment archive not found." });
+    }
+    const ticket = signDeployDownloadTicket(req.authUser!.uid, 600);
+    return res.json({
+      ticket,
+      expiresInSeconds: 600,
+      downloadPath: `/download/school-fees-server.zip?ticket=${encodeURIComponent(ticket)}`,
+    });
+  });
+
+  app.get("/api/download/deploy-zip", (req: AuthedRequest, res: Response) =>
+    handleDeployZipDownload(req, res, "school-fees-server.zip"),
+  );
+  app.get("/download/school-fees-server.zip", (req: AuthedRequest, res: Response) =>
+    handleDeployZipDownload(req, res, "school-fees-server.zip"),
+  );
+  app.get("/api/download/backend-zip", (req: AuthedRequest, res: Response) =>
+    handleDeployZipDownload(req, res, "school-fees-backend.zip"),
+  );
+  app.get("/download/school-fees-backend.zip", (req: AuthedRequest, res: Response) =>
+    handleDeployZipDownload(req, res, "school-fees-backend.zip"),
+  );
+  app.get("/api/download/frontend-zip", (req: AuthedRequest, res: Response) =>
+    handleDeployZipDownload(req, res, "school-fees-frontend.zip"),
+  );
+  app.get("/download/school-fees-frontend.zip", (req: AuthedRequest, res: Response) =>
+    handleDeployZipDownload(req, res, "school-fees-frontend.zip"),
+  );
+
+  app.all("/api/*", (_req: Request, res: Response) => {
+    return res.status(404).json({ error: "API endpoint not found." });
+  });
+
+  if (exposeRootStatus) {
+    app.get("/", (_req: Request, res: Response) => {
+      return res.json({
+        ok: true,
+        service: "school-fees-backend",
+        provider: getActiveDbProvider(),
+        apiPrefix: "/api",
+      });
+    });
+  }
+
+  return app;
+}

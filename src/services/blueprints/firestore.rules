@@ -1,0 +1,312 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isSuperAdmin() {
+      return signedIn() && profile().role == "super_admin" && profile().status == "approved";
+    }
+
+    function isApprovedStaff() {
+      return signedIn() && profile().status == "approved" && profile().schoolId != null;
+    }
+
+    function isSchoolAdmin() {
+      return signedIn() && profile().role == "school_admin" && profile().status == "approved" && profile().schoolId != null;
+    }
+
+    function isSchoolAdminForSchool(schoolId) {
+      return isSchoolAdmin() && profile().schoolId == schoolId;
+    }
+
+    function isSchoolRole(role) {
+      return role in ["staff", "accountant", "head_of_school"];
+    }
+
+    function sameSchool(schoolId) {
+      return isApprovedStaff() && profile().schoolId == schoolId;
+    }
+
+    function canReadPayroll(schoolId) {
+      return isSuperAdmin()
+        || (sameSchool(schoolId) && profile().role in ["school_admin", "accountant", "head_of_school"]);
+    }
+
+    function canWritePayroll(schoolId) {
+      return isSuperAdmin()
+        || (sameSchool(schoolId) && profile().role in ["school_admin", "accountant"]);
+    }
+
+    match /users/{userId} {
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && exists(/databases/$(database)/documents/systemSettings/bootstrap)
+        && request.resource.data.role == "staff"
+        && request.resource.data.status == "pending_token"
+        && request.resource.data.schoolId == null;
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && !exists(/databases/$(database)/documents/systemSettings/bootstrap)
+        && request.auth.token.firebase.sign_in_provider == "google.com"
+        && request.resource.data.role == "super_admin"
+        && request.resource.data.status == "approved"
+        && request.resource.data.schoolId == null;
+      allow read: if signedIn() && (request.auth.uid == userId || isSuperAdmin() || (isSchoolAdmin() && resource.data.schoolId == profile().schoolId));
+      allow update: if signedIn() && request.auth.uid == userId
+        && !("role" in request.resource.data.diff(resource.data).changedKeys())
+        && !("status" in request.resource.data.diff(resource.data).changedKeys())
+        && !("schoolId" in request.resource.data.diff(resource.data).changedKeys());
+      allow update: if signedIn()
+        && request.auth.uid == userId
+        && resource.data.status == "pending_token"
+        && request.resource.data.status == "token_verified"
+        && request.resource.data.role == "staff"
+        && request.resource.data.tokenCode is string
+        && get(/databases/$(database)/documents/accessTokens/$(request.resource.data.tokenCode)).data.status == "used"
+        && get(/databases/$(database)/documents/accessTokens/$(request.resource.data.tokenCode)).data.usedBy == request.auth.uid
+        && request.resource.data.schoolId == get(/databases/$(database)/documents/accessTokens/$(request.resource.data.tokenCode)).data.schoolId;
+      allow delete: if signedIn()
+        && request.auth.uid == userId
+        && resource.data.status == "pending_token";
+      allow update, delete: if isSuperAdmin();
+      allow update: if isSchoolAdmin()
+        && resource.data.schoolId == profile().schoolId
+        && request.resource.data.schoolId == profile().schoolId
+        && isSchoolRole(resource.data.role)
+        && isSchoolRole(request.resource.data.role)
+        && resource.data.status == "token_verified"
+        && request.resource.data.status == "approved";
+    }
+
+    match /accessTokens/{tokenId} {
+      allow get: if isSuperAdmin()
+        || (signedIn() && resource.data.status == "active");
+      allow list: if isSuperAdmin() || (isSchoolAdmin() && resource.data.schoolId == profile().schoolId);
+      allow create: if isSuperAdmin()
+        && request.resource.data.code == tokenId
+        && request.resource.data.status == "active"
+        && request.resource.data.schoolId is string
+        && request.resource.data.expiresAt is timestamp;
+      allow create: if isSchoolAdmin()
+        && request.resource.data.code == tokenId
+        && request.resource.data.status == "active"
+        && request.resource.data.schoolId == profile().schoolId
+        && request.resource.data.expiresAt is timestamp;
+      allow update: if isSuperAdmin();
+      allow update: if isSchoolAdmin()
+        && resource.data.schoolId == profile().schoolId
+        && request.resource.data.schoolId == resource.data.schoolId
+        && request.resource.data.code == resource.data.code
+        && request.resource.data.status == resource.data.status
+        && request.resource.data.diff(resource.data).changedKeys().hasOnly(["whatsappStatus", "whatsappError", "whatsappQueuedAt", "updatedAt"])
+        && request.resource.data.whatsappStatus == "queued";
+      allow update: if signedIn()
+        && resource.data.status == "active"
+        && request.time < resource.data.expiresAt
+        && request.resource.data.status == "used"
+        && request.resource.data.usedBy == request.auth.uid
+        && request.resource.data.usedByEmail == request.auth.token.email
+        && request.resource.data.schoolId == resource.data.schoolId
+        && request.resource.data.code == resource.data.code
+        && request.resource.data.diff(resource.data).changedKeys().hasOnly(["status", "usedBy", "usedByEmail", "usedAt", "updatedAt"]);
+      allow delete: if isSuperAdmin() || (isSchoolAdmin() && resource.data.schoolId == profile().schoolId);
+    }
+
+    match /schools/{schoolId} {
+      allow read: if isSuperAdmin() || sameSchool(schoolId);
+      allow create, update, delete: if isSuperAdmin();
+      allow update: if isSchoolAdmin()
+        && schoolId == profile().schoolId
+        && request.resource.data.name == resource.data.name;
+    }
+
+    match /classes/{classId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+      allow create: if isSuperAdmin() || isSchoolAdminForSchool(request.resource.data.schoolId);
+      allow update, delete: if isSuperAdmin()
+        || (isSchoolAdmin() && profile().schoolId == resource.data.schoolId && request.resource.data.schoolId == resource.data.schoolId);
+      allow delete: if isSchoolAdmin() && profile().schoolId == resource.data.schoolId;
+    }
+
+    match /feeNames/{feeNameId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+      allow create: if isSuperAdmin() || isSchoolAdminForSchool(request.resource.data.schoolId);
+      allow update, delete: if isSuperAdmin()
+        || (isSchoolAdmin() && profile().schoolId == resource.data.schoolId && request.resource.data.schoolId == resource.data.schoolId);
+      allow delete: if isSchoolAdmin() && profile().schoolId == resource.data.schoolId;
+    }
+
+    match /feeTypes/{feeTypeId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+      allow create: if isSuperAdmin()
+        || (isSchoolAdmin()
+          && profile().schoolId == request.resource.data.schoolId
+          && request.resource.data.feeNameId is string
+          && request.resource.data.classId is string
+        );
+      allow update: if isSuperAdmin()
+        || (isSchoolAdmin()
+          && profile().schoolId == resource.data.schoolId
+          && request.resource.data.schoolId == resource.data.schoolId
+          && request.resource.data.feeNameId is string
+          && request.resource.data.classId is string
+        );
+      allow delete: if isSuperAdmin()
+        || (isSchoolAdmin() && profile().schoolId == resource.data.schoolId);
+    }
+
+    match /bankAccounts/{bankAccountId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+      allow create: if isSuperAdmin()
+        && request.resource.data.feeNameId is string
+        || (isSchoolAdmin()
+          && profile().schoolId == request.resource.data.schoolId
+          && request.resource.data.feeNameId is string);
+      allow update: if request.resource.data.feeNameId is string
+        && (isSuperAdmin()
+          || (isSchoolAdmin()
+          && profile().schoolId == resource.data.schoolId
+          && request.resource.data.schoolId == resource.data.schoolId
+        ));
+      allow delete: if isSuperAdmin()
+        || (isSchoolAdmin() && profile().schoolId == resource.data.schoolId);
+    }
+
+    match /students/{studentId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+      allow create: if isSuperAdmin()
+        || isSchoolAdminForSchool(request.resource.data.schoolId)
+        || (sameSchool(request.resource.data.schoolId)
+          && !("importedFrom" in request.resource.data));
+      allow update: if isSuperAdmin()
+        || (sameSchool(resource.data.schoolId) && request.resource.data.schoolId == resource.data.schoolId);
+      allow delete: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+    }
+
+    match /payments/{paymentId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+      allow create: if isSuperAdmin() || sameSchool(request.resource.data.schoolId);
+      allow update: if isSuperAdmin()
+        || (sameSchool(resource.data.schoolId) && request.resource.data.schoolId == resource.data.schoolId);
+      allow delete: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+    }
+
+    match /payrolls/{payrollId} {
+      allow read: if canReadPayroll(resource.data.schoolId);
+      allow create: if canWritePayroll(request.resource.data.schoolId)
+        && request.resource.data.year is number
+        && request.resource.data.staffName is string
+        && request.resource.data.month is string;
+      allow update: if canWritePayroll(resource.data.schoolId)
+        && request.resource.data.schoolId == resource.data.schoolId;
+      allow delete: if canWritePayroll(resource.data.schoolId);
+    }
+
+    match /payrollEmployees/{employeeId} {
+      allow read: if canReadPayroll(resource.data.schoolId);
+      allow create: if canWritePayroll(request.resource.data.schoolId)
+        && request.resource.data.fullName is string
+        && request.resource.data.basicSalary is number;
+      allow update: if canWritePayroll(resource.data.schoolId)
+        && request.resource.data.schoolId == resource.data.schoolId;
+      allow delete: if canWritePayroll(resource.data.schoolId);
+    }
+
+    match /payrollSettings/{settingId} {
+      allow read: if canReadPayroll(resource.data.schoolId);
+      allow create: if canWritePayroll(request.resource.data.schoolId)
+        && request.resource.data.year is number
+        && request.resource.data.name is string
+        && request.resource.data.amount is number;
+      allow update: if canWritePayroll(resource.data.schoolId)
+        && request.resource.data.schoolId == resource.data.schoolId;
+      allow delete: if canWritePayroll(resource.data.schoolId);
+    }
+
+    match /payrollContributions/{contributionId} {
+      allow read: if canReadPayroll(resource.data.schoolId);
+      allow create: if canWritePayroll(request.resource.data.schoolId)
+        && request.resource.data.year is number
+        && request.resource.data.employeeId is string
+        && request.resource.data.name is string;
+      allow update: if canWritePayroll(resource.data.schoolId)
+        && request.resource.data.schoolId == resource.data.schoolId;
+      allow delete: if canWritePayroll(resource.data.schoolId);
+    }
+
+    match /payrollLoans/{loanId} {
+      allow read: if canReadPayroll(resource.data.schoolId);
+      allow create: if canWritePayroll(request.resource.data.schoolId)
+        && request.resource.data.year is number
+        && request.resource.data.employeeId is string
+        && request.resource.data.principal is number;
+      allow update: if canWritePayroll(resource.data.schoolId)
+        && request.resource.data.schoolId == resource.data.schoolId;
+      allow delete: if canWritePayroll(resource.data.schoolId);
+    }
+
+    match /pdfLayouts/{layoutId} {
+      allow get: if isSuperAdmin()
+        || (isApprovedStaff() && layoutId == profile().schoolId + "_fees_report");
+      allow list: if isSuperAdmin();
+      allow create, update: if isSuperAdmin()
+        && request.resource.data.schoolId is string
+        && request.resource.data.type == "fees_report"
+        && layoutId == request.resource.data.schoolId + "_fees_report";
+      allow delete: if isSuperAdmin();
+    }
+
+    match /excelLayouts/{layoutId} {
+      allow get: if isSuperAdmin()
+        || (isApprovedStaff() && resource.data.schoolId == profile().schoolId);
+      allow list: if isSuperAdmin();
+      allow create, update: if isSuperAdmin()
+        && request.resource.data.schoolId is string
+        && request.resource.data.year is string
+        && request.resource.data.type == "payments_download";
+      allow delete: if isSuperAdmin();
+    }
+
+    match /activityLogs/{logId} {
+      allow create: if signedIn()
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && (!("schoolId" in request.resource.data)
+          || request.resource.data.schoolId == null
+          || request.resource.data.schoolId == profile().schoolId
+          || isSuperAdmin());
+      allow read: if isSuperAdmin()
+        || (isSchoolAdmin() && resource.data.schoolId == profile().schoolId)
+        || (signedIn() && resource.data.actorUid == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    match /systemSettings/{settingId} {
+      allow get: if settingId == "bootstrap"
+        || (settingId == "academicYears" && (isApprovedStaff() || isSchoolAdmin()))
+        || (settingId == "whatsapp" && isSchoolAdmin())
+        || isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if settingId == "bootstrap"
+        && signedIn()
+        && !exists(/databases/$(database)/documents/systemSettings/bootstrap)
+        && request.auth.token.firebase.sign_in_provider == "google.com"
+        && request.resource.data.firstSuperAdminUid == request.auth.uid;
+      allow create, update, delete: if isSuperAdmin();
+    }
+
+    match /setupRegistrations/{registrationId} {
+      allow read: if isSuperAdmin() || sameSchool(resource.data.schoolId);
+      allow create: if isSuperAdmin() || isSchoolAdminForSchool(request.resource.data.schoolId);
+      allow update: if isSuperAdmin()
+        || (isSchoolAdmin() && profile().schoolId == resource.data.schoolId && request.resource.data.schoolId == resource.data.schoolId);
+      allow delete: if isSuperAdmin();
+    }
+  }
+}

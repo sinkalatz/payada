@@ -1,0 +1,30 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function profile() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isSuperAdmin() {
+      return signedIn() && profile().role == "super_admin" && profile().status == "approved";
+    }
+
+    function isSchoolAdmin(schoolId) {
+      return signedIn()
+        && profile().role == "school_admin"
+        && profile().status == "approved"
+        && profile().schoolId == schoolId;
+    }
+
+    match /school-logos/{schoolId}/{fileName} {
+      allow read: if signedIn();
+      allow write: if (isSuperAdmin() || isSchoolAdmin(schoolId))
+        && request.resource.size < 2 * 1024 * 1024
+        && request.resource.contentType.matches("image/.*");
+    }
+  }
+}

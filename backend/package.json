@@ -1,0 +1,30 @@
+{
+  "name": "school-fees-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "node server.js",
+    "start:ts": "tsx server.ts",
+    "start:js": "node server.js",
+    "build": "tsx build.ts"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "firebase-admin": "^14.5.1",
+    "google-auth-library": "^11.3.4",
+    "mysql2": "^3.26.0",
+    "pg": "^8.23.1",
+    "sql.js": "^1.17.0",
+    "tsx": "^4.21.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/sql.js": "^1.16.1",
+    "esbuild": "^0.25.0"
+  }
+}
