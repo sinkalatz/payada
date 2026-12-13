@@ -9,6 +9,7 @@ export const PAGE_TO_PATH = {
   reports: "/fees/reports",
   downloads: "/fees/downloads",
   setup: "/fees/setup",
+  page_setup: "/fees/page-setup",
   cleanup: "/fees/cleanup",
   payroll_dashboard: "/payroll/dashboard",
   payroll_employees: "/payroll/employees",

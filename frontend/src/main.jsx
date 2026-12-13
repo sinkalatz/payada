@@ -109,6 +109,9 @@ const Downloads = lazy(() =>
 const Setup = lazy(() =>
   import("./pages/SetupPage").then((m) => ({ default: m.Setup })),
 );
+const PageSetup = lazy(() =>
+  import("./pages/PageSetupPage").then((m) => ({ default: m.PageSetup })),
+);
 const ProfilePage = lazy(() =>
   import("./pages/ProfileAndCleanupPages").then((m) => ({ default: m.ProfilePage })),
 );
@@ -133,6 +136,7 @@ function isRoutePermitted(parsedRoute, profile) {
   if (!profile || profile.status !== "approved") return false;
   const isSuper = profile.role === "super_admin";
   if (parsedRoute.page === "cleanup") return isSuper;
+  if (parsedRoute.page === "page_setup") return isSuper || profile.role === "school_admin";
   if (parsedRoute.page === "admin") {
     if (!isSuper && profile.role !== "school_admin") return false;
     if ((parsedRoute.adminTab === "backup" || parsedRoute.adminTab === "whatsapp") && !isSuper) {
@@ -771,6 +775,7 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
         label: "Configuration & Admin",
         items: [
           ["setup", "Academic Setup", Building2],
+          ...(isSuper || profile.role === "school_admin" ? [["page_setup", "Page Setup", SlidersHorizontal]] : []),
           ...(isSuper || profile.role === "school_admin" ? [["admin", "School & Users", UserCheck]] : []),
           ...(isSuper ? [["cleanup", "Data Cleanup", Trash2]] : []),
         ],
@@ -985,6 +990,7 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
           {page === "reports" && <Reports schoolId={schoolFilter} year={selectedYear} profile={profile} availableYears={availableYears} currentSchool={currentSchool} />}
           {page === "downloads" && <Downloads schoolId={schoolFilter} year={selectedYear} currentSchool={currentSchool} profile={profile} isSuper={isSuper} />}
           {page === "setup" && <Setup schoolId={schoolFilter} year={selectedYear} profile={profile} isSuper={isSuper} availableYears={availableYears} schools={schools} currentSchool={currentSchool} />}
+          {page === "page_setup" && (isSuper || profile.role === "school_admin") && <PageSetup schoolId={schoolFilter} year={selectedYear} currentSchool={currentSchool} profile={profile} />}
           {page === "profile" && <ProfilePage user={user} profile={profile} currentSchool={currentSchool} />}
           {page === "cleanup" && isSuper && <DataCleanup schools={schools} profile={profile} />}
           {page === "admin" && (isSuper || profile.role === "school_admin") && (

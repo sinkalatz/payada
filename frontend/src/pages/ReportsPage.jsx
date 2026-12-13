@@ -1,14 +1,12 @@
 import React, { useDeferredValue, useEffect, useMemo, useState } from "react";
-import { ArrowUp, CheckCircle2, Download, Pencil, Search, Upload, UsersRound, X } from "lucide-react";
+import { ArrowUp, CheckCircle2, Download, Search, UsersRound } from "lucide-react";
 import { Timestamp, collection, db, doc, getDoc, query, serverTimestamp, updateDoc, writeBatch } from "../services/dbClient";
 import { Loader, Modal, Panel, DataTable } from "../components/UiPrimitives";
 import {
   money,
   todayDate,
   makeSessionId,
-  logoFileToDataUrl,
   friendlyUploadError,
-  friendlyPdfLayoutError,
   recordActivity,
   dateFromValue,
   formatDate,
@@ -20,9 +18,6 @@ import {
   feeBankInfo,
   bankInfoHtml,
   FEES_REPORT_LAYOUT_TYPE,
-  fontOptions,
-  tokenHelpText,
-  clampNumber,
   normalizeFeesReportLayout,
   applyFeesReportTokens,
   useDocument,
@@ -238,392 +233,6 @@ function balanceDisplayValue(value) {
   return amount < 0 ? `(${money.format(Math.abs(amount))})` : money.format(amount);
 }
 
-export function PdfDesignerModal({
-  initialLayout,
-  currentSchool,
-  designerPreview,
-  year,
-  isSuper,
-  schoolId,
-  savedPdfLayout,
-  profile,
-  onClose,
-}) {
-  const [pdfDraft, setPdfDraft] = useState(() => normalizeFeesReportLayout(initialLayout, currentSchool));
-  const [pdfSelectedBlock, setPdfSelectedBlock] = useState("header");
-  const [pdfLayoutSaving, setPdfLayoutSaving] = useState(false);
-  const [pdfLayoutError, setPdfLayoutError] = useState("");
-  const selectedPdfBlock = pdfDraft?.blocks?.[pdfSelectedBlock];
-
-  function updatePdfDraft(field, value) {
-    setPdfLayoutError("");
-    setPdfDraft((current) => ({ ...normalizeFeesReportLayout(current, currentSchool), [field]: value }));
-  }
-
-  function updatePdfBlock(blockId, patch) {
-    setPdfLayoutError("");
-    setPdfDraft((current) => {
-      const normalized = normalizeFeesReportLayout(current, currentSchool);
-      return {
-        ...normalized,
-        blocks: {
-          ...normalized.blocks,
-          [blockId]: {
-            ...normalized.blocks[blockId],
-            ...patch,
-          },
-        },
-      };
-    });
-  }
-
-  function movePdfBlock(blockId, dx, dy) {
-    const block = pdfDraft?.blocks?.[blockId];
-    if (!block) return;
-    updatePdfBlock(blockId, {
-      x: clampNumber(Number(block.x || 0) + dx, 0, 560, block.x || 0),
-      y: clampNumber(Number(block.y || 0) + dy, 0, 810, block.y || 0),
-    });
-  }
-
-  async function handleExtraLogoUpload(file) {
-    if (!file) return;
-    try {
-      const dataUrl = await logoFileToDataUrl(file);
-      setPdfDraft((current) => {
-        const normalized = normalizeFeesReportLayout(current, currentSchool);
-        return {
-          ...normalized,
-          extraLogoDataUrl: dataUrl,
-          blocks: {
-            ...normalized.blocks,
-            systemLogo: {
-              ...normalized.blocks.systemLogo,
-              dataUrl,
-              hidden: false,
-            },
-          },
-        };
-      });
-    } catch (error) {
-      setPdfLayoutError(friendlyPdfLayoutError(error));
-    }
-  }
-
-  async function handleWatermarkLogoUpload(file) {
-    if (!file) return;
-    try {
-      const dataUrl = await logoFileToDataUrl(file);
-      setPdfDraft((current) => {
-        const normalized = normalizeFeesReportLayout(current, currentSchool);
-        return {
-          ...normalized,
-          watermarkLogoDataUrl: dataUrl,
-          blocks: {
-            ...normalized.blocks,
-            watermarkLogo: {
-              ...normalized.blocks.watermarkLogo,
-              dataUrl,
-              hidden: false,
-            },
-          },
-        };
-      });
-    } catch (error) {
-      setPdfLayoutError(friendlyPdfLayoutError(error));
-    }
-  }
-
-  function removeUploadedPdfLogo(blockId, dataField) {
-    setPdfDraft((current) => {
-      const normalized = normalizeFeesReportLayout(current, currentSchool);
-      return {
-        ...normalized,
-        [dataField]: "",
-        blocks: {
-          ...normalized.blocks,
-          [blockId]: {
-            ...normalized.blocks[blockId],
-            dataUrl: "",
-            hidden: true,
-          },
-        },
-      };
-    });
-  }
-
-  async function savePdfLayout(event) {
-    event.preventDefault();
-    if (!isSuper || !schoolId || !pdfDraft) return;
-    setPdfLayoutSaving(true);
-    setPdfLayoutError("");
-    const normalized = normalizeFeesReportLayout(pdfDraft, currentSchool);
-    try {
-      const layoutPayload = {
-        ...normalized,
-        schoolId,
-        type: FEES_REPORT_LAYOUT_TYPE,
-        updatedBy: profile.uid,
-        updatedAt: serverTimestamp(),
-        createdAt: savedPdfLayout?.createdAt || serverTimestamp(),
-      };
-      await updateDoc(doc(db, "schools", schoolId), {
-        feesReportPdfLayout: layoutPayload,
-        updatedAt: serverTimestamp(),
-      });
-      recordActivity({
-        action: "reports.pdf_layout_saved",
-        actor: profile,
-        schoolId,
-        entity: "schools",
-        entityId: schoolId,
-        details: {
-          type: FEES_REPORT_LAYOUT_TYPE,
-          fontFamily: normalized.fontFamily,
-          systemLogo: !normalized.blocks.systemLogo.hidden,
-          movedBlocks: Object.keys(normalized.blocks).length,
-        },
-      });
-      onClose();
-    } catch (error) {
-      setPdfLayoutError(friendlyPdfLayoutError(error));
-    } finally {
-      setPdfLayoutSaving(false);
-    }
-  }
-
-  function pdfBlockText(blockId) {
-    const block = pdfDraft?.blocks?.[blockId];
-    if (!block) return "";
-    return pdfSelectedBlock === blockId
-      ? block.text || ""
-      : applyFeesReportTokens(block.text, designerPreview, year);
-  }
-
-  function renderPdfEditorTextBlock(blockId) {
-    const block = pdfDraft?.blocks?.[blockId];
-    if (!block || block.hidden) return null;
-    const selected = pdfSelectedBlock === blockId;
-    return (
-      <button
-        type="button"
-        className={`pdf-word-block pdf-word-text ${selected ? "selected" : ""}`}
-        style={{
-          left: block.x,
-          top: block.y,
-          width: block.w,
-          fontSize: `${block.size}px`,
-          fontWeight: block.bold ? 800 : 400,
-          textAlign: block.align,
-        }}
-        onClick={() => setPdfSelectedBlock(blockId)}
-        key={blockId}
-      >
-        {selected ? (
-          <textarea
-            value={pdfBlockText(blockId)}
-            onChange={(event) => updatePdfBlock(blockId, { text: event.target.value, hidden: false })}
-            onClick={(event) => event.stopPropagation()}
-          />
-        ) : (
-          <span>{pdfBlockText(blockId) || PDF_BLOCK_LABELS[blockId]}</span>
-        )}
-      </button>
-    );
-  }
-
-  function renderPdfEditorLogoBlock(blockId, src) {
-    const block = pdfDraft?.blocks?.[blockId];
-    if (!block || block.hidden || !src) return null;
-    const selected = pdfSelectedBlock === blockId;
-    const watermark = block.type === "watermark";
-    return (
-      <button
-        type="button"
-        className={`pdf-word-block pdf-word-logo ${watermark ? "pdf-word-watermark" : ""} ${selected ? "selected" : ""}`}
-        style={{ left: block.x, top: block.y, width: block.size, height: block.size, opacity: watermark ? block.opacity : 1 }}
-        onClick={() => setPdfSelectedBlock(blockId)}
-        key={blockId}
-      >
-        <img src={src} alt="" />
-        {selected && <strong>{PDF_BLOCK_LABELS[blockId]}</strong>}
-      </button>
-    );
-  }
-
-  return (
-    <Modal title="Fee report PDF layout" onClose={onClose}>
-      <form className="pdf-designer word-mode" onSubmit={savePdfLayout}>
-        <div className="pdf-word-toolbar">
-          <select value={pdfDraft.fontFamily} onChange={(event) => updatePdfDraft("fontFamily", event.target.value)} aria-label="Font">
-            {fontOptions.map((font) => <option value={font} key={font}>{font}</option>)}
-          </select>
-          <label>Margin<input type="number" min="4" max="24" value={pdfDraft.pageMargin} onChange={(event) => updatePdfDraft("pageMargin", event.target.value)} /></label>
-          <label>Border<input type="color" value={pdfDraft.borderColor} onChange={(event) => updatePdfDraft("borderColor", event.target.value)} /></label>
-          <label>Table<input type="color" value={pdfDraft.tableHeaderColor} onChange={(event) => updatePdfDraft("tableHeaderColor", event.target.value)} /></label>
-          <label className="logo-upload-preview pdf-logo-upload">
-            <Upload size={18} />
-            <span>System logo<small>Upload using the same school logo control.</small></span>
-            <input type="file" accept="image/*" onChange={(event) => handleExtraLogoUpload(event.target.files?.[0])} />
-          </label>
-          <label className="logo-upload-preview pdf-logo-upload">
-            <Upload size={18} />
-            <span>Watermark logo<small>Background logo behind the report.</small></span>
-            <input type="file" accept="image/*" onChange={(event) => handleWatermarkLogoUpload(event.target.files?.[0])} />
-          </label>
-          <button className="primary" disabled={pdfLayoutSaving}>{pdfLayoutSaving ? <Loader small /> : <Pencil size={17} />} Save PDF layout</button>
-        </div>
-        <div className="pdf-word-tools">
-          <div className="pdf-block-tabs">
-            {Object.keys(pdfDraft.blocks).map((blockId) => (
-              <button
-                type="button"
-                className={pdfSelectedBlock === blockId ? "active" : ""}
-                onClick={() => setPdfSelectedBlock(blockId)}
-                key={blockId}
-              >
-                {PDF_BLOCK_LABELS[blockId]}
-              </button>
-            ))}
-          </div>
-          {selectedPdfBlock && (
-            <div className="pdf-selected-tools">
-              <button type="button" onClick={() => movePdfBlock(pdfSelectedBlock, 0, -8)}>Up</button>
-              <button type="button" onClick={() => movePdfBlock(pdfSelectedBlock, 0, 8)}>Down</button>
-              <button type="button" onClick={() => movePdfBlock(pdfSelectedBlock, -8, 0)}>Left</button>
-              <button type="button" onClick={() => movePdfBlock(pdfSelectedBlock, 8, 0)}>Right</button>
-              <label>X<input type="number" value={selectedPdfBlock.x || 0} onChange={(event) => updatePdfBlock(pdfSelectedBlock, { x: event.target.value })} /></label>
-              <label>Y<input type="number" value={selectedPdfBlock.y || 0} onChange={(event) => updatePdfBlock(pdfSelectedBlock, { y: event.target.value })} /></label>
-              {selectedPdfBlock.type !== "logo" && selectedPdfBlock.type !== "watermark" && <label>Width<input type="number" min="90" max="560" value={selectedPdfBlock.w || 240} onChange={(event) => updatePdfBlock(pdfSelectedBlock, { w: event.target.value })} /></label>}
-              <label>Size<input type="number" min={selectedPdfBlock.type === "logo" || selectedPdfBlock.type === "watermark" ? 28 : 8} max={selectedPdfBlock.type === "watermark" ? 700 : selectedPdfBlock.type === "logo" ? 140 : 30} value={selectedPdfBlock.size || 12} onChange={(event) => updatePdfBlock(pdfSelectedBlock, { size: event.target.value })} /></label>
-              {selectedPdfBlock.type === "watermark" && <label>Opacity<input type="number" min="0.03" max="0.35" step="0.01" value={selectedPdfBlock.opacity || 0.1} onChange={(event) => updatePdfBlock(pdfSelectedBlock, { opacity: event.target.value })} /></label>}
-              {selectedPdfBlock.type === "text" && <button type="button" className={selectedPdfBlock.bold ? "active" : ""} onClick={() => updatePdfBlock(pdfSelectedBlock, { bold: !selectedPdfBlock.bold })}>Bold</button>}
-              {selectedPdfBlock.type === "text" && (
-                <select value={selectedPdfBlock.align || "left"} onChange={(event) => updatePdfBlock(pdfSelectedBlock, { align: event.target.value })} aria-label="Align">
-                  <option value="left">Left</option>
-                  <option value="center">Center</option>
-                  <option value="right">Right</option>
-                </select>
-              )}
-              <label><input type="checkbox" checked={!selectedPdfBlock.hidden} onChange={(event) => updatePdfBlock(pdfSelectedBlock, { hidden: !event.target.checked })} /> Show</label>
-              {pdfSelectedBlock === "watermarkLogo" && (
-                <label className="logo-upload-preview pdf-logo-upload pdf-selected-upload">
-                  <Upload size={16} />
-                  <span>{selectedPdfBlock.dataUrl || pdfDraft.watermarkLogoDataUrl ? "Change watermark" : "Upload watermark"}</span>
-                  <input type="file" accept="image/*" onChange={(event) => handleWatermarkLogoUpload(event.target.files?.[0])} />
-                </label>
-              )}
-              {pdfSelectedBlock === "systemLogo" && (
-                <label className="logo-upload-preview pdf-logo-upload pdf-selected-upload">
-                  <Upload size={16} />
-                  <span>{selectedPdfBlock.dataUrl || pdfDraft.extraLogoDataUrl ? "Change system logo" : "Upload system logo"}</span>
-                  <input type="file" accept="image/*" onChange={(event) => handleExtraLogoUpload(event.target.files?.[0])} />
-                </label>
-              )}
-              {pdfSelectedBlock === "systemLogo" && (selectedPdfBlock.dataUrl || pdfDraft.extraLogoDataUrl) && <button type="button" onClick={() => removeUploadedPdfLogo("systemLogo", "extraLogoDataUrl")}>Remove system logo</button>}
-              {pdfSelectedBlock === "watermarkLogo" && (selectedPdfBlock.dataUrl || pdfDraft.watermarkLogoDataUrl) && <button type="button" onClick={() => removeUploadedPdfLogo("watermarkLogo", "watermarkLogoDataUrl")}>Remove watermark</button>}
-            </div>
-          )}
-        </div>
-        <div className="pdf-word-page-wrap">
-          <div
-            className="pdf-word-page"
-            style={{
-              fontFamily: `${pdfDraft.fontFamily}, Arial, sans-serif`,
-              borderColor: pdfDraft.borderColor,
-            }}
-          >
-            {renderPdfEditorLogoBlock("watermarkLogo", pdfDraft.blocks.watermarkLogo.dataUrl || pdfDraft.watermarkLogoDataUrl)}
-            {renderPdfEditorLogoBlock("schoolLogo", designerPreview.schoolLogoURL)}
-            {renderPdfEditorLogoBlock("systemLogo", pdfDraft.blocks.systemLogo.dataUrl || pdfDraft.extraLogoDataUrl)}
-            {PDF_TEXT_BLOCKS.map((blockId) => renderPdfEditorTextBlock(blockId))}
-            {!pdfDraft.blocks.summary.hidden && (
-              <button
-                type="button"
-                className={`pdf-word-block pdf-word-table ${pdfSelectedBlock === "summary" ? "selected" : ""}`}
-                style={{ left: pdfDraft.blocks.summary.x, top: pdfDraft.blocks.summary.y, width: pdfDraft.blocks.summary.w }}
-                onClick={() => setPdfSelectedBlock("summary")}
-              >
-                <table>
-                  <colgroup className="fee-summary-cols"><col /><col /><col /><col /><col /></colgroup>
-                  <thead>
-                    <tr><th style={{ background: pdfDraft.tableHeaderColor }}>Fee type</th><th style={{ background: pdfDraft.tableHeaderColor }}>Bank</th><th style={{ background: pdfDraft.tableHeaderColor }}>Expected</th><th style={{ background: pdfDraft.tableHeaderColor }}>Paid</th><th style={{ background: pdfDraft.tableHeaderColor }}>Debt</th></tr>
-                  </thead>
-                  <tbody>
-                    {designerPreview.feeRows.map((feeRow, index) => (
-                      <tr key={`${feeRow.feeName}-${index}`}>
-                        <td>{feeRow.feeName}</td>
-                        <td>{renderBankInfoLines(feeRow.bankInfo)}</td>
-                        <td>{money.format(feeRow.expected)}</td>
-                        <td>{money.format(feeRow.paid)}</td>
-                        <td>{balanceDisplayValue(feeRow.balance)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  <tfoot>
-                    <tr><td>Total</td><td>-</td><td>{money.format(designerPreview.expected)}</td><td>{money.format(designerPreview.paid)}</td><td>{balanceDisplayValue(designerPreview.balance)}</td></tr>
-                  </tfoot>
-                </table>
-              </button>
-            )}
-            {!pdfDraft.blocks.payments.hidden && (
-              <button
-                type="button"
-                className={`pdf-word-block pdf-word-table ${pdfSelectedBlock === "payments" ? "selected" : ""}`}
-                style={{ left: pdfDraft.blocks.payments.x, top: dynamicPaymentsTop(pdfDraft, designerPreview), width: pdfDraft.blocks.payments.w }}
-                onClick={() => setPdfSelectedBlock("payments")}
-              >
-                <strong>Fee payment breakdown</strong>
-                <table>
-                  <colgroup>
-                    <col style={{ width: "18%" }} />
-                    <col style={{ width: "17%" }} />
-                    {(designerPreview.paymentColumns || []).map((column) => <col key={column.key} />)}
-                    <col style={{ width: "16%" }} />
-                  </colgroup>
-                  <thead>
-                    <tr>
-                      <th style={{ background: pdfDraft.tableHeaderColor }}>Payment date</th>
-                      <th style={{ background: pdfDraft.tableHeaderColor }}>Receipt</th>
-                      {(designerPreview.paymentColumns || []).map((column) => (
-                        <th key={column.key} style={{ background: pdfDraft.tableHeaderColor }}>{column.label}</th>
-                      ))}
-                      <th style={{ background: pdfDraft.tableHeaderColor }}>Total</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(designerPreview.paymentRows || []).map((payment) => (
-                      <tr key={payment.key}>
-                        <td>{payment.date || "-"}</td>
-                        <td>{payment.receiptNo || "-"}</td>
-                        {(designerPreview.paymentColumns || []).map((column) => (
-                          <td key={column.key} className="money-cell">{Number(payment.amounts?.[column.key] || 0) > 0 ? money.format(payment.amounts[column.key]) : "-"}</td>
-                        ))}
-                        <td className="money-cell total-cell">{money.format(payment.total || 0)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  <tfoot>
-                    <tr>
-                      <td colSpan="2">Total</td>
-                      {(designerPreview.paymentColumns || []).map((column) => (
-                        <td key={column.key} className="money-cell total-cell">{money.format(designerPreview.paymentColumnTotals?.[column.key] || 0)}</td>
-                      ))}
-                      <td className="money-cell total-cell">{money.format(designerPreview.paymentGrandTotal || 0)}</td>
-                    </tr>
-                  </tfoot>
-                </table>
-              </button>
-            )}
-          </div>
-        </div>
-        <p className="empty-inline pdf-token-strip">Tokens: {tokenHelpText}</p>
-        {pdfLayoutError && <p className="error">{pdfLayoutError}</p>}
-      </form>
-    </Modal>
-  );
-}
-
 export function ReportPreviewModal({ reportPreview, pdfLayout, currentSchool, year, onPrint, onClose }) {
   const layout = normalizeFeesReportLayout(pdfLayout, currentSchool);
 
@@ -765,7 +374,6 @@ export function ReportPreviewModal({ reportPreview, pdfLayout, currentSchool, ye
 }
 
 export function Reports({ schoolId, year, profile, availableYears = [], currentSchool }) {
-  const isSuper = profile.role === "super_admin";
   const { items: students, loading: studentsLoading } = useScoped("students", schoolId, year, "fullName");
   const { items: classes, loading: classesLoading } = useScoped("classes", schoolId, year, "name");
   const { items: feeNames, loading: feeNamesLoading } = useScoped("feeNames", schoolId, year, "name");
@@ -791,7 +399,6 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
   const [bulkPromoteMessage, setBulkPromoteMessage] = useState("");
   const [bulkPromoteError, setBulkPromoteError] = useState("");
   const [reportPreview, setReportPreview] = useState(null);
-  const [showPdfDesigner, setShowPdfDesigner] = useState(false);
   const savedSchoolPdfLayout = currentSchool?.feesReportPdfLayout || null;
   const pdfLayout = useMemo(
     () => normalizeFeesReportLayout(savedSchoolPdfLayout || savedPdfLayout, currentSchool),
@@ -1510,45 +1117,6 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
     }, 250);
   }
 
-  const designerPreview = useMemo(() => reportPreview || {
-    name: report[0]?.name || "Student Name",
-    className: report[0]?.className || "Class",
-    stream: report[0]?.stream || "A",
-    expected: report[0]?.expected || 0,
-    paid: report[0]?.paid || 0,
-    balance: report[0]?.balance || 0,
-    status: report[0]?.status || "Status",
-    schoolName: currentSchool?.name || "School",
-    schoolRegion: currentSchool?.region || "",
-    schoolDistrict: currentSchool?.district || "",
-    schoolPhone: currentSchool?.phone || "",
-    schoolLogoURL: currentSchool?.logoURL || "",
-    studentPhone: "",
-    feeLabel: selectedFeeName?.name || "All fees",
-    termLabel: selectedPeriods.length && periodFilter !== "" ? termName(selectedPeriods[Number(periodFilter)], Number(periodFilter)) : "",
-    feeRows: [
-      {
-        feeTypeId: "sample-fee",
-        feeName: selectedFeeName?.name || "Registered fee",
-        bankInfo: "Account name\nBank name - Account number",
-        expected: report[0]?.expected || 0,
-        paid: report[0]?.paid || 0,
-        balance: report[0]?.balance || 0,
-        status: report[0]?.status || "Status",
-      },
-    ],
-    paymentColumns: [{ key: "sample-fee", label: selectedFeeName?.name || "Registered fee" }],
-    paymentRows: [{
-      key: "sample-row",
-      date: todayDate(),
-      receiptNo: "Receipt",
-      amounts: { "sample-fee": report[0]?.paid || 0 },
-      total: report[0]?.paid || 0,
-    }],
-    paymentColumnTotals: { "sample-fee": report[0]?.paid || 0 },
-    paymentGrandTotal: report[0]?.paid || 0,
-  }, [reportPreview, report, currentSchool, selectedFeeName, selectedPeriods, periodFilter]);
-
   const reportColumns = feeNameFilter
     ? ["Student", "Class", "Stream", "Expected", "Paid", "Debt", "Status"]
     : ["Student", "Class", "Stream", "Expected", "Paid", "Debt", "Status", "Actions"];
@@ -1589,16 +1157,6 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
           ))}
         </div>
         <div className="report-filter-bar">
-          {isSuper && (
-            <button
-              type="button"
-              className="action-button secondary-button report-promote-class-button"
-              onClick={() => setShowPdfDesigner(true)}
-              title="Set fee report PDF layout"
-            >
-              <Pencil size={17} /> PDF layout
-            </button>
-          )}
           {!feeNameFilter && (
             <button
               type="button"
@@ -1713,19 +1271,6 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
           busy={bulkPromoting}
           onPromoteClass={promoteSelectedClass}
           onClose={() => setBulkPromoteOpen(false)}
-        />
-      )}
-      {showPdfDesigner && (
-        <PdfDesignerModal
-          initialLayout={savedSchoolPdfLayout || savedPdfLayout}
-          currentSchool={currentSchool}
-          designerPreview={designerPreview}
-          year={year}
-          isSuper={isSuper}
-          schoolId={schoolId}
-          savedPdfLayout={savedPdfLayout}
-          profile={profile}
-          onClose={() => setShowPdfDesigner(false)}
         />
       )}
       {reportPreview && (

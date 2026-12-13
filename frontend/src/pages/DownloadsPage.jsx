@@ -1,16 +1,8 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from "react";
-import { Download, Pencil, Search, Upload } from "lucide-react";
-import { collection, db, doc, serverTimestamp, updateDoc } from "../services/dbClient";
-import { Loader, Modal, Panel } from "../components/UiPrimitives";
+import React, { useDeferredValue, useMemo, useState } from "react";
+import { Download, Search } from "lucide-react";
+import { Loader, Panel } from "../components/UiPrimitives";
 import {
   money,
-  logoFileToPngDataUrl,
-  recordActivity,
-  PAYMENTS_DOWNLOAD_EXCEL_LAYOUT_TYPE,
-  fontOptions,
-  layoutTokens,
-  tokenHelpText,
-  normalizePaymentsExcelLayout,
   applyFeesReportTokens,
   classOrderValue,
   classDisplayId,
@@ -22,252 +14,15 @@ import {
   termName,
   currentTermIndex,
   normalizeCsvKey,
+  normalizePaymentsExcelLayout,
   useScoped,
 } from "../utils/appHelpers";
 
-export function ExcelLayoutModal({ open, initialLayout, schoolId, year, savedExcelLayout, profile, previewContext, onClose }) {
-  const [draft, setDraft] = useState(null);
-  const [headerIndex, setHeaderIndex] = useState(0);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (open) {
-      setDraft(normalizePaymentsExcelLayout(initialLayout, schoolId, year));
-      setHeaderIndex(0);
-      setError("");
-    } else {
-      setDraft(null);
-    }
-  }, [open, initialLayout, schoolId, year]);
-
-  if (!open || !draft) return null;
-
-  function insertHeaderToken(token) {
-    setDraft((current) => {
-      if (!current) return current;
-      const headerRows = [...current.headerRows];
-      const index = Math.min(Math.max(Number(headerIndex || 0), 0), 4);
-      const val = headerRows[index] || "";
-      headerRows[index] = `${val}${val && !/\s$/.test(val) ? " " : ""}{${token}}`;
-      return { ...current, headerRows };
-    });
-  }
-
-  async function updateLogo(side, file) {
-    if (!file) return;
-    try {
-      const dataUrl = await logoFileToPngDataUrl(file);
-      setDraft((current) => ({
-        ...current,
-        [side === "left" ? "leftLogoDataUrl" : "rightLogoDataUrl"]: dataUrl,
-      }));
-      setError("");
-    } catch (err) {
-      setError(err.message || "Logo upload failed.");
-    }
-  }
-
-  async function handleSave(event) {
-    event.preventDefault();
-    if (!schoolId || !draft) return;
-    setSaving(true);
-    setError("");
-    try {
-      const normalized = normalizePaymentsExcelLayout(draft, schoolId, year);
-      const layoutPayload = {
-        ...normalized,
-        updatedAt: serverTimestamp(),
-        updatedBy: profile?.uid || "",
-        createdAt: savedExcelLayout?.createdAt || serverTimestamp(),
-      };
-      await updateDoc(doc(db, "schools", schoolId), {
-        paymentsExcelLayout: layoutPayload,
-        updatedAt: serverTimestamp(),
-      });
-      recordActivity({
-        action: "downloads.excel_layout_saved",
-        actor: profile,
-        schoolId,
-        entity: "schools",
-        entityId: schoolId,
-        details: { year, type: PAYMENTS_DOWNLOAD_EXCEL_LAYOUT_TYPE },
-      });
-      onClose();
-    } catch (err) {
-      setError(err.message || "Excel layout save failed.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <Modal title="Payments Excel layout" onClose={onClose}>
-      <form className="excel-layout-form" onSubmit={handleSave}>
-        <div className="excel-header-row-editor">
-          {draft.headerRows.map((text, index) => (
-            <label key={`header-${index}`}>
-              Header {index + 1}
-              <input
-                value={text}
-                onFocus={() => setHeaderIndex(index)}
-                onChange={(event) => {
-                  const headerRows = [...draft.headerRows];
-                  headerRows[index] = event.target.value;
-                  setDraft({ ...draft, headerRows });
-                }}
-                placeholder={`Header ${index + 1}`}
-              />
-            </label>
-          ))}
-        </div>
-        <div className="excel-token-panel">
-          <div className="excel-token-target">
-            <span>Insert token into</span>
-            <select value={headerIndex} onChange={(event) => setHeaderIndex(Number(event.target.value))}>
-              {draft.headerRows.map((item, index) => <option key={`target-${index}`} value={index}>Header {index + 1}</option>)}
-            </select>
-          </div>
-          <div className="excel-token-buttons">
-            {layoutTokens.map((token) => (
-              <button type="button" key={token} onClick={() => insertHeaderToken(token)}>{`{${token}}`}</button>
-            ))}
-          </div>
-          <p className="empty-inline pdf-token-strip">Tokens: {tokenHelpText}</p>
-        </div>
-        <div className="excel-logo-row">
-          <label className="logo-upload-preview pdf-logo-upload">
-            <Upload size={18} />
-            <span>{draft.leftLogoDataUrl ? "Change left logo" : "Left logo"}<small>Shows on the left side of Excel header.</small></span>
-            <input type="file" accept="image/*" onChange={(event) => updateLogo("left", event.target.files?.[0])} />
-          </label>
-          {draft.leftLogoDataUrl && <button type="button" className="action-button secondary-button compact-button" onClick={() => setDraft({ ...draft, leftLogoDataUrl: "" })}>Remove left logo</button>}
-          <label className="logo-upload-preview pdf-logo-upload">
-            <Upload size={18} />
-            <span>{draft.rightLogoDataUrl ? "Change right logo" : "Right logo"}<small>Shows on the right side of Excel header.</small></span>
-            <input type="file" accept="image/*" onChange={(event) => updateLogo("right", event.target.files?.[0])} />
-          </label>
-          {draft.rightLogoDataUrl && <button type="button" className="action-button secondary-button compact-button" onClick={() => setDraft({ ...draft, rightLogoDataUrl: "" })}>Remove right logo</button>}
-        </div>
-        <div className="excel-layout-grid">
-          <label>
-            Header font
-            <select value={draft.headerFontFamily} onChange={(event) => setDraft({ ...draft, headerFontFamily: event.target.value })}>
-              {fontOptions.map((font) => <option key={font} value={font}>{font}</option>)}
-            </select>
-          </label>
-          <label>
-            Header size
-            <input type="number" min="8" max="28" value={draft.headerFontSize} onChange={(event) => setDraft({ ...draft, headerFontSize: event.target.value })} />
-          </label>
-          <label>
-            Header align
-            <select value={draft.headerAlign} onChange={(event) => setDraft({ ...draft, headerAlign: event.target.value })}>
-              <option value="left">Left</option>
-              <option value="center">Center</option>
-              <option value="right">Right</option>
-            </select>
-          </label>
-          <label>
-            Table font
-            <select value={draft.tableFontFamily} onChange={(event) => setDraft({ ...draft, tableFontFamily: event.target.value })}>
-              {fontOptions.map((font) => <option key={font} value={font}>{font}</option>)}
-            </select>
-          </label>
-          <label>
-            Table size
-            <input type="number" min="8" max="16" value={draft.tableFontSize} onChange={(event) => setDraft({ ...draft, tableFontSize: event.target.value })} />
-          </label>
-          <label>
-            Header color
-            <input type="color" value={draft.headerFillColor} onChange={(event) => setDraft({ ...draft, headerFillColor: event.target.value })} />
-          </label>
-          <label>
-            Border color
-            <input type="color" value={draft.borderColor} onChange={(event) => setDraft({ ...draft, borderColor: event.target.value })} />
-          </label>
-          <label>
-            Money format
-            <select value={draft.moneyFormat} onChange={(event) => setDraft({ ...draft, moneyFormat: event.target.value })}>
-              <option value="#,##0">2,000,000,000</option>
-              <option value="#,##0.00">2,000,000,000.00</option>
-            </select>
-          </label>
-          <label className="check-row">
-            <input type="checkbox" checked={draft.headerBold} onChange={(event) => setDraft({ ...draft, headerBold: event.target.checked })} />
-            Bold header
-          </label>
-          <label className="check-row">
-            <input type="checkbox" checked={draft.headerItalic} onChange={(event) => setDraft({ ...draft, headerItalic: event.target.checked })} />
-            Italic header
-          </label>
-          <label className="check-row">
-            <input type="checkbox" checked={draft.headerUnderline} onChange={(event) => setDraft({ ...draft, headerUnderline: event.target.checked })} />
-            Underline header
-          </label>
-          <label className="check-row">
-            <input type="checkbox" checked={draft.tableBold} onChange={(event) => setDraft({ ...draft, tableBold: event.target.checked })} />
-            Bold table data
-          </label>
-          <label className="check-row">
-            <input type="checkbox" checked={draft.tableItalic} onChange={(event) => setDraft({ ...draft, tableItalic: event.target.checked })} />
-            Italic table data
-          </label>
-          <label className="check-row">
-            <input type="checkbox" checked={draft.totalBold} onChange={(event) => setDraft({ ...draft, totalBold: event.target.checked })} />
-            Bold total
-          </label>
-        </div>
-        <div className="excel-layout-preview">
-          <div className="excel-preview-headers" style={{ fontFamily: draft.headerFontFamily, fontSize: `${draft.headerFontSize}px`, fontWeight: draft.headerBold ? 800 : 500, fontStyle: draft.headerItalic ? "italic" : "normal", textDecoration: draft.headerUnderline ? "underline" : "none", textAlign: draft.headerAlign }}>
-            {draft.leftLogoDataUrl && <img src={draft.leftLogoDataUrl} alt="" />}
-            <div>
-              {draft.headerRows.map((item, index) => <p key={`preview-${index}`}>{applyFeesReportTokens(item, previewContext, year) || `Header ${index + 1}`}</p>)}
-            </div>
-            {draft.rightLogoDataUrl && <img src={draft.rightLogoDataUrl} alt="" />}
-          </div>
-          <table style={{ fontFamily: draft.tableFontFamily, fontSize: `${draft.tableFontSize}px`, fontWeight: draft.tableBold ? 700 : 400, fontStyle: draft.tableItalic ? "italic" : "normal" }}>
-            <thead>
-              <tr>
-                {["S/N", "Student name", "Phone", "Fees", "Total paid"].map((item) => (
-                  <th key={item} style={{ background: draft.headerFillColor, borderColor: draft.borderColor, fontWeight: draft.headerBold ? 800 : 500 }}>{item}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td style={{ borderColor: draft.borderColor }}>1</td>
-                <td style={{ borderColor: draft.borderColor }}>Sample Student</td>
-                <td style={{ borderColor: draft.borderColor }}>0712345678</td>
-                <td style={{ borderColor: draft.borderColor }}>2,000,000</td>
-                <td style={{ borderColor: draft.borderColor }}>2,000,000</td>
-              </tr>
-              <tr>
-                <td style={{ borderColor: draft.borderColor }} />
-                <td style={{ borderColor: draft.borderColor, fontWeight: draft.totalBold ? 800 : 500 }}>Total</td>
-                <td style={{ borderColor: draft.borderColor }} />
-                <td style={{ borderColor: draft.borderColor, fontWeight: draft.totalBold ? 800 : 500 }}>2,000,000</td>
-                <td style={{ borderColor: draft.borderColor, fontWeight: draft.totalBold ? 800 : 500 }}>2,000,000</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        {error && <p className="error">{error}</p>}
-        <div className="modal-actions">
-          <button type="button" className="action-button secondary-button" onClick={onClose}>Cancel</button>
-          <button className="primary" disabled={saving}>{saving ? <Loader small /> : <Pencil size={17} />} Save Excel layout</button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
-export function Downloads({ schoolId, year, currentSchool, profile, isSuper = false }) {
+export function Downloads({ schoolId, year, currentSchool }) {
   const [downloadFeeNameFilter, setDownloadFeeNameFilter] = useState("");
   const [downloadMode, setDownloadMode] = useState("payments");
   const [downloadSearch, setDownloadSearch] = useState("");
   const deferredSearch = useDeferredValue(downloadSearch);
-  const [excelLayoutOpen, setExcelLayoutOpen] = useState(false);
   const { items: classes, loading: classesLoading } = useScoped("classes", schoolId, year, "name");
   const { items: students, loading: studentsLoading } = useScoped("students", schoolId, year, "fullName");
   const { items: payments, loading: paymentsLoading } = useScoped("payments", schoolId, year, "paidAt");
@@ -521,10 +276,6 @@ export function Downloads({ schoolId, year, currentSchool, profile, isSuper = fa
     return termName(periods[index], index);
   }
 
-  function openExcelLayout() {
-    setExcelLayoutOpen(true);
-  }
-
   async function downloadPaymentsMatrix() {
     const header = singleFeeDownloadView
       ? [
@@ -757,11 +508,6 @@ export function Downloads({ schoolId, year, currentSchool, profile, isSuper = fa
             <Search size={16} />
             <input placeholder="Search student, phone, class" value={downloadSearch} onChange={(event) => setDownloadSearch(event.target.value)} />
           </div>
-          {isSuper && (
-            <button className="button-link" type="button" onClick={openExcelLayout} disabled={!schoolId}>
-              <Pencil size={17} /> Excel layout
-            </button>
-          )}
           <button className="button-link downloads-excel-button" type="button" onClick={downloadPaymentsMatrix} disabled={!schoolId || rows.length === 0}>
             <Download size={17} /> Download Excel
           </button>
@@ -855,16 +601,6 @@ export function Downloads({ schoolId, year, currentSchool, profile, isSuper = fa
           </table>
         </div>
       )}
-      <ExcelLayoutModal
-        open={excelLayoutOpen}
-        initialLayout={savedExcelLayout}
-        schoolId={schoolId}
-        year={year}
-        savedExcelLayout={savedExcelLayout}
-        profile={profile}
-        previewContext={excelPreviewContext}
-        onClose={() => setExcelLayoutOpen(false)}
-      />
     </Panel>
   );
 }

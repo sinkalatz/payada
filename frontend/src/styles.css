@@ -5565,7 +5565,8 @@ tbody tr:last-child td {
   font-weight: 600;
 }
 
-.payroll-print-setup {
+.payroll-print-setup,
+.page-setup-shell {
   display: grid;
   gap: 16px;
 }
@@ -5618,6 +5619,9 @@ tbody tr:last-child td {
 }
 
 .payroll-seg-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 7px 12px;
   border: 0;
   border-radius: var(--radius-sm);
