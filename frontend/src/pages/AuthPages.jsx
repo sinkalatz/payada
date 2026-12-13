@@ -409,7 +409,7 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
               <div style={{ display: "grid", gap: 8 }}>
                 <input
                   type="url"
-                  placeholder="https://api.yourschool.com or http://YOUR_SERVER:4000"
+                  placeholder="https://api.yourschool.com or http://YOUR_SERVER:4003"
                   value={apiUrlInput}
                   onChange={(e) => {
                     setApiUrlInput(e.target.value);

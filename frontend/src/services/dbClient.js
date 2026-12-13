@@ -573,7 +573,7 @@ export function normalizeBackendUrl(rawUrl) {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error("Enter a valid Backend API URL (for example http://localhost:4000 or https://api.yourschool.com).");
+    throw new Error("Enter a valid Backend API URL (for example http://localhost:4003 or https://api.yourschool.com).");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Backend API URL must use http:// or https://");
@@ -699,7 +699,7 @@ async function fetchWithTimeout(
     }
     const target = typeof input === "string" ? input : "/api";
     const e = new Error(
-      `Unable to reach Backend API (${target}). Start the Node backend server (./start-forever.sh or cd backend && npm start) and open http://SERVER:4000, or connect your Backend API URL above.`,
+      `Unable to reach Backend API (${target}). Start the Node backend server (./start-forever.sh or cd backend && npm start) and open http://SERVER:4003, or connect your Backend API URL above.`,
     );
     e.backendUnreachable = true;
     emitBackendApiFailure(true, e.message);
@@ -736,7 +736,7 @@ async function parseJsonApiResponse(res) {
 
   if (!body || typeof body !== "object") {
     const err = new Error(
-      `Backend API (/api) was not reached (HTTP ${res.status}, received ${contentType || "non-JSON"} instead of JSON). Run the Node backend (./start-forever.sh or cd backend && npm start) and open http://localhost:4000 (or connect your Backend API URL above) instead of opening static dist/ alone.`,
+      `Backend API (/api) was not reached (HTTP ${res.status}, received ${contentType || "non-JSON"} instead of JSON). Run the Node backend (./start-forever.sh or cd backend && npm start) and open http://localhost:4003 (or connect your Backend API URL above) instead of opening static dist/ alone.`,
     );
     err.status = res.status;
     err.backendUnreachable = true;
@@ -849,7 +849,7 @@ export function buildSameServerBackendCandidates() {
   if (!host) return [];
 
   const isLocalHost = host === "localhost" || host === "127.0.0.1" || host === "::1";
-  const ports = ["4000", "4001", "4002", "4003"];
+  const ports = ["4003", "4004", "4005", "4006"];
   const candidates = [];
   const pushUnique = (url) => {
     const clean = String(url || "").trim().replace(/\/+$/, "");
@@ -865,23 +865,23 @@ export function buildSameServerBackendCandidates() {
       }
     }
     if (host === "localhost") {
-      pushUnique("http://127.0.0.1:4000");
-      pushUnique("http://127.0.0.1:4001");
+      pushUnique("http://127.0.0.1:4003");
+      pushUnique("http://127.0.0.1:4004");
     } else if (host === "127.0.0.1") {
-      pushUnique("http://localhost:4000");
-      pushUnique("http://localhost:4001");
+      pushUnique("http://localhost:4003");
+      pushUnique("http://localhost:4004");
     }
   } else if (proto === "https:") {
-    if (currentPort !== "4000") {
-      pushUnique(`https://${host}:4000`);
+    if (currentPort !== "4003") {
+      pushUnique(`https://${host}:4003`);
     }
     if (isLocalHost) {
-      pushUnique(`http://${host}:4000`);
-      pushUnique(`http://${host}:4001`);
+      pushUnique(`http://${host}:4003`);
+      pushUnique(`http://${host}:4004`);
       if (host === "localhost") {
-        pushUnique("http://127.0.0.1:4000");
+        pushUnique("http://127.0.0.1:4003");
       } else {
-        pushUnique("http://localhost:4000");
+        pushUnique("http://localhost:4003");
       }
     }
   }

@@ -1107,7 +1107,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       const reqHostname = extractHostWithoutPort(reqHost);
 
       if (reqHost && parsed.host.toLowerCase() === reqHost.toLowerCase()) return true;
-      // Same server hostname or IP across different ports (e.g. frontend :80/:3000 -> backend :4000)
+      // Same server hostname or IP across different ports (e.g. frontend :80/:3000 -> backend :4003)
       if (reqHostname && originHost === reqHostname) return true;
       // Treat localhost and 127.0.0.1 as same local machine over HTTP
       if (

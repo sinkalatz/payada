@@ -346,7 +346,7 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
     const saved = getConfiguredBackendUrl();
     if (saved) return saved;
     if (typeof window !== "undefined" && ["localhost", "127.0.0.1"].includes(window.location.hostname)) {
-      return `http://${window.location.hostname}:4000`;
+      return `http://${window.location.hostname}:4003`;
     }
     return "";
   });
@@ -1059,12 +1059,12 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
                     This frontend web page (<code>dist/</code>) needs your running <code>backend/</code> API server.
                     Deploy the standalone <code>backend/</code> folder on your Node.js server (<code>npm start</code> or{" "}
                     <code>./start-forever.sh</code>), then enter its API URL below (e.g.{" "}
-                    <code>https://api.yourschool.com</code> or <code>http://YOUR_SERVER_IP:4000</code>):
+                    <code>https://api.yourschool.com</code> or <code>http://YOUR_SERVER_IP:4003</code>):
                   </p>
                   <div style={{ display: "grid", gap: 8 }}>
                     <input
                       type="url"
-                      placeholder="http://localhost:4000 or https://api.yourschool.com"
+                      placeholder="http://localhost:4003 or https://api.yourschool.com"
                       value={backendUrlInput}
                       onChange={(e) => {
                         setBackendConnectError("");

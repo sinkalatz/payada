@@ -1379,6 +1379,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
                           Computed from Payments vs registered fees (Fee_Structure): <strong>{analysis.clearedCount}</strong> fee-cleared,{" "}
                           <strong>{analysis.partialOrUnpaidCount}</strong> owing balance
                           {analysis.noFeeConfigCount > 0 ? `, ${analysis.noFeeConfigCount} without configured fees` : ""}
+                          {analysis.promotedFromPriorCount > 0 ? ` • ${analysis.promotedFromPriorCount} recognized from ${analysis.prevYear} (promoted)` : ""}
                           {analysis.alreadyPromotedCount > 0 ? ` • ${analysis.alreadyPromotedCount} already in ${analysis.nextYear}` : ""}
                         </small>
                       </div>
@@ -1518,6 +1519,12 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
                                 <td>
                                   <strong>{item.fullName}</strong>
                                   {item.admissionNumber ? <div className="muted" style={{ fontSize: 12 }}>{item.admissionNumber}</div> : null}
+                                  {item.promotedFromPrior ? (
+                                    <div className="muted" style={{ fontSize: 12, color: "#047857" }}>
+                                      Promoted from {item.promotedFromYear || analysis.prevYear}
+                                      {item.promotedFromClassName ? ` (${item.promotedFromClassName})` : ""}
+                                    </div>
+                                  ) : null}
                                 </td>
                                 <td>{item.className}</td>
                                 <td className="money-cell">{money.format(item.requiredFee)}</td>
@@ -1869,7 +1876,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
               <div style={{ display: "grid", gap: 8 }}>
                 <input
                   type="url"
-                  placeholder="https://api.yourschool.com or http://YOUR_SERVER:4000"
+                  placeholder="https://api.yourschool.com or http://YOUR_SERVER:4003"
                   value={apiUrlInput}
                   onChange={(e) => {
                     setApiUrlInput(e.target.value);

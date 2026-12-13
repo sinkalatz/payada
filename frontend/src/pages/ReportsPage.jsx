@@ -448,10 +448,33 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
     () => buildSchoolFeeIndexes(classes, feeTypes, payments, feeNames),
     [classes, feeTypes, payments, feeNames],
   );
-  const promotedStudentIdSet = useMemo(
-    () => new Set(nextYearStudents.map((nextStudent) => nextStudent.promotedFromStudentId).filter(Boolean)),
-    [nextYearStudents],
-  );
+  const nextYearStudentMatcher = useMemo(() => {
+    const idSet = new Set();
+    const admSet = new Set();
+    const nameMap = new Map();
+    const normName = (v) => String(v || "").trim().toLowerCase().replace(/\s+/g, " ");
+    nextYearStudents.forEach((ns) => {
+      if (ns.promotedFromStudentId) idSet.add(ns.promotedFromStudentId);
+      const adm = String(ns.admissionNumber || "").trim().toLowerCase();
+      if (adm && adm !== "0") admSet.add(adm);
+      const nk = normName(ns.fullName);
+      if (nk) {
+        if (!nameMap.has(nk)) nameMap.set(nk, []);
+        nameMap.get(nk).push(adm && adm !== "0" ? adm : "");
+      }
+    });
+    return (student) => {
+      if (!student) return false;
+      if (idSet.has(student.id)) return true;
+      const adm = String(student.admissionNumber || "").trim().toLowerCase();
+      const hasAdm = Boolean(adm && adm !== "0");
+      if (hasAdm && admSet.has(adm)) return true;
+      const nk = normName(student.fullName);
+      if (!nk || !nameMap.has(nk)) return false;
+      const nextAdms = nameMap.get(nk);
+      return nextAdms.some((nextAdm) => !hasAdm || !nextAdm || nextAdm === adm);
+    };
+  }, [nextYearStudents]);
 
   useEffect(() => {
     if (!feeNameFilter) {
@@ -476,7 +499,7 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
         overallBalance += Math.max(expected - paid, 0);
       }
       const canPromote = nonZeroFees.length > 0 && overallBalance <= 0;
-      const isPromoted = promotedStudentIdSet.has(student.id);
+      const isPromoted = nextYearStudentMatcher(student);
       const currentClass = indexes.classById.get(student.classId);
       const currentOrder = classOrderValue(currentClass);
       const promoteOptionsCount = currentOrder === Number.MAX_SAFE_INTEGER
@@ -491,7 +514,7 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
       });
     }
     return meta;
-  }, [students, indexes, promotedStudentIdSet, orderedNextYearClasses]);
+  }, [students, indexes, nextYearStudentMatcher, orderedNextYearClasses]);
 
   const report = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
@@ -555,7 +578,7 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
   }, [students, classFilter, deferredSearch, feeNameFilter, periodFilter, selectedFeeName, indexes, studentPromotionMeta]);
 
   function isStudentPromoted(student) {
-    return promotedStudentIdSet.has(student.id);
+    return nextYearStudentMatcher(student);
   }
 
   function promotableNextClasses(student) {
@@ -1135,10 +1158,10 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
   const bulkCarryoverFees = useMemo(() => {
     if (!bulkPromoteOpen || !classFilter) return [];
     const eligibleStudents = students.filter(
-      (student) => student.classId === classFilter && student.status !== "inactive" && canPromoteStudent(student) && !isStudentPromoted(student),
+      (student) => student.classId === classFilter && student.status !== "inactive" && canPromoteStudent(student) && !nextYearStudentMatcher(student),
     );
     return carryoverFeesForStudents(eligibleStudents);
-  }, [bulkPromoteOpen, classFilter, students, studentPromotionMeta, promotedStudentIdSet]);
+  }, [bulkPromoteOpen, classFilter, students, studentPromotionMeta, nextYearStudentMatcher]);
 
   return (
     <Panel title={`Collection report by student - ${year}`}>

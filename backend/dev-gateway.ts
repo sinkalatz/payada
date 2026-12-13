@@ -6,6 +6,7 @@ import express, { type Request, type Response } from "express";
 import { createBackendApp } from "./app.ts";
 import { getActiveDbProvider } from "./neonDb.ts";
 
+const initialGatewayPort = process.env.GATEWAY_PORT || process.env.PORT;
 const backendDir = path.dirname(fileURLToPath(import.meta.url));
 const frontendDir = path.resolve(backendDir, "..", "frontend");
 const backendEnvPath = path.join(backendDir, ".env");
@@ -17,7 +18,7 @@ try {
     } else {
       fs.writeFileSync(
         backendEnvPath,
-        "ALLOWED_ORIGINS=\nCONFIG_SECRET_KEY=\nDATABASE_URL=\nDB_PROVIDER=\nFIREBASE_PROJECT_ID=\nGOOGLE_CLIENT_ID=\nMYSQL_URL=\nPORT=4000\nRUNTIME_CONFIG_DIR=\nSESSION_SECRET=\nSQLITE_BACKUP_PATH=\nSQLITE_PATH=\n",
+        "ALLOWED_ORIGINS=\nCONFIG_SECRET_KEY=\nDATABASE_URL=\nDB_PROVIDER=\nFIREBASE_PROJECT_ID=\nGOOGLE_CLIENT_ID=\nMYSQL_URL=\nPORT=4003\nRUNTIME_CONFIG_DIR=\nSESSION_SECRET=\nSQLITE_BACKUP_PATH=\nSQLITE_PATH=\n",
         { encoding: "utf8", mode: 0o600 },
       );
     }
@@ -57,7 +58,7 @@ async function startDevGateway() {
     });
   }
 
-  const port = Number(process.env.PORT || 3000);
+  const port = Number(initialGatewayPort || 3000);
   app.listen(port, "0.0.0.0", () => {
     console.log(`Server running on http://0.0.0.0:${port} (db: ${getActiveDbProvider()})`);
   });

@@ -20,7 +20,7 @@ const DEFAULT_BACKEND_ENV_TEMPLATE = [
   "FIREBASE_PROJECT_ID=",
   "GOOGLE_CLIENT_ID=",
   "MYSQL_URL=",
-  "PORT=4000",
+  "PORT=4003",
   "RUNTIME_CONFIG_DIR=",
   "SESSION_SECRET=",
   "SQLITE_BACKUP_PATH=",
@@ -67,7 +67,7 @@ if (shouldServeDist) {
   });
 }
 
-const preferredPort = Number(process.env.PORT || 4000);
+const preferredPort = Number(process.env.PORT || 4003);
 const allowPortFallback =
   process.env.AUTO_PORT_FALLBACK !== "false" && !process.env.PASSENGER_APP_ENV && !process.env.PASSENGER_BASE_URI;
 
@@ -182,7 +182,7 @@ function listenWithFallback(targetPort: number, maxFallbackPort: number, forceIp
       }
       console.error(
         `\nPort ${targetPort} is already in use by another program.\n` +
-          `Change PORT=4000 to another port (e.g. PORT=4500) in backend/.env, or stop the app using port ${targetPort}.\n`,
+          `Change PORT=4003 to another port (e.g. PORT=4500) in backend/.env, or stop the app using port ${targetPort}.\n`,
       );
       process.exit(1);
     }

@@ -14,14 +14,14 @@ export default function BackendConnectGate({ installStatus, onConnected }) {
   const sameServerSuggestions = useMemo(() => {
     const list = buildSameServerBackendCandidates();
     if (list.length > 0) return list.slice(0, 3);
-    if (hostname) return [`http://${hostname}:4000`];
-    return ["http://localhost:4000"];
+    if (hostname) return [`http://${hostname}:4003`];
+    return ["http://localhost:4003"];
   }, [hostname]);
 
   const [apiUrl, setApiUrl] = useState(() => {
     const saved = getConfiguredBackendUrl();
     if (saved) return saved;
-    if (!isHttpsPage && hostname) return `http://${hostname}:4000`;
+    if (!isHttpsPage && hostname) return `http://${hostname}:4003`;
     return "";
   });
   const [busyMode, setBusyMode] = useState("");
@@ -106,7 +106,7 @@ export default function BackendConnectGate({ installStatus, onConnected }) {
             <p style={{ margin: 0, fontSize: "0.9rem", lineHeight: 1.55 }}>
               Run <code>cd backend &amp;&amp; npm install &amp;&amp; npm start</code> (or <code>./start-forever.sh</code>).
               When running, the terminal prints your <strong>Local Backend API Link</strong> (for example{" "}
-              <code>http://localhost:4000</code> or <code>http://YOUR_SERVER_IP:4000</code>).
+              <code>http://localhost:4003</code> or <code>http://YOUR_SERVER_IP:4003</code>).
             </p>
           </div>
 
@@ -118,7 +118,7 @@ export default function BackendConnectGate({ installStatus, onConnected }) {
               <input
                 type="text"
                 required
-                placeholder={isHttpsPage ? "https://api.yourschool.com" : "http://localhost:4000 or http://YOUR_SERVER_IP:4000"}
+                placeholder={isHttpsPage ? "https://api.yourschool.com" : "http://localhost:4003 or http://YOUR_SERVER_IP:4003"}
                 value={apiUrl}
                 onChange={(e) => {
                   setError("");

@@ -52,7 +52,7 @@ const ecosystemConfig = `module.exports = {
       max_memory_restart: "512M",
       env: {
         NODE_ENV: "production",
-        PORT: 4000,
+        PORT: 4003,
       },
     },
   ],
@@ -121,7 +121,7 @@ if [ ! -f "backend/.env" ] && [ -f "backend/.env.example" ]; then
   echo "Created backend/.env from backend/.env.example"
 fi
 
-PORT_VAL="\${PORT:-4000}"
+PORT_VAL="\${PORT:-4003}"
 if [ -f ".env" ]; then
   ENV_PORT="$(grep -E '^PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '[:space:]' || true)"
   if [ -n "$ENV_PORT" ]; then
@@ -193,9 +193,9 @@ Folda hii ina **Frontend pekee** (HTML/JS/CSS tayari kwa static hosting kama Ngi
 1. Upload maudhui yote ya folda hii kwenye web root yako (mfano \`/var/www/html\` au \`public_html/\`).
 2. Washa \`backend/\` (\`school-fees-backend/\`) kwenye server yako (\`npm start\` au \`./start-forever.sh\`).
 3. **Kama Frontend na Backend viko kwenye server moja:**
-   - Frontend itajichukua na kuunganika yenyewe moja kwa moja na \`backend/\` (kupitia \`/api\` au port \`4000\`–\`4003\`).
+   - Frontend itajichukua na kuunganika yenyewe moja kwa moja na \`backend/\` (kupitia \`/api\` au port \`4003\`–\`4006\`).
 4. **Kama Frontend iko server/domain nyingine au ikishindwa kukutana na Backend:**
-   - Kabla ya kufanya chochote, frontend itakuomba uweke **Backend API URL** (mfano \`http://localhost:4000\`, \`http://IP_YA_SERVER:4000\`, au \`https://api.yourschool.com\`).
+   - Kabla ya kufanya chochote, frontend itakuomba uweke **Backend API URL** (mfano \`http://localhost:4003\`, \`http://IP_YA_SERVER:4003\`, au \`https://api.yourschool.com\`).
    - Unaweza pia kuweka API URL mapema ndani ya \`config.json\`:
      \`\`\`json
      {
@@ -218,12 +218,12 @@ npm start
 # Au 24/7 Linux VPS:
 chmod +x start-forever.sh && ./start-forever.sh
 \`\`\`
-Kisha fungua \`http://localhost:4000\` (au \`http://IP_YA_SERVER:4000\`).
+Kisha fungua \`http://localhost:4003\` (au \`http://IP_YA_SERVER:4003\`).
 
 ## Njia 2: Kutenganisha Kabisa Frontend na Backend
 - Tumia \`school-fees-frontend.zip\` (\`dist/\`) kwa web host yako.
 - Tumia \`school-fees-backend.zip\` (\`backend/\`) kwa Node.js API server yako.
-- Ukisha-run \`backend/\`, itaonyesha Local API Link (mfano \`http://localhost:4000\`) na Server IP Link kwenye terminal. Frontend iko server moja itachukua yenyewe; ikishindwa kukutana, itaomba Backend API Link kabla ya kuendelea.
+- Ukisha-run \`backend/\`, itaonyesha Local API Link (mfano \`http://localhost:4003\`) na Server IP Link kwenye terminal. Frontend iko server moja itachukua yenyewe; ikishindwa kukutana, itaomba Backend API Link kabla ya kuendelea.
 `;
 
 function addDirToZip(zip: any, localDir: string, zipPrefix: string) {
@@ -289,7 +289,7 @@ async function main() {
       max_memory_restart: "512M",
       env: {
         NODE_ENV: "production",
-        PORT: 4000,
+        PORT: 4003,
       },
     },
   ],
@@ -311,7 +311,7 @@ if [ ! -f ".env" ] && [ -f ".env.example" ]; then
   echo "Created .env from .env.example"
 fi
 
-PORT_VAL="\${PORT:-4000}"
+PORT_VAL="\${PORT:-4003}"
 if [ -f ".env" ]; then
   ENV_PORT="$(grep -E '^PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '[:space:]' || true)"
   if [ -n "$ENV_PORT" ]; then
@@ -359,7 +359,7 @@ Folda hii inajitegemea kwa **100%** — haina faili yoyote ya frontend (\`dist/\
    npm install --omit=dev
    npm start
    \`\`\`
-   Ukisha-run, angalia terminal — itaonyesha **Local Backend API Link** (mfano \`http://localhost:4000\`) na **Server IP Link** (mfano \`http://192.168.1.50:4000\`).
+   Ukisha-run, angalia terminal — itaonyesha **Local Backend API Link** (mfano \`http://localhost:4003\`) na **Server IP Link** (mfano \`http://192.168.1.50:4003\`).
 
 2. **Linux VPS (24/7 na PM2):**
    \`\`\`bash

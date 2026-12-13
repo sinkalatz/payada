@@ -838,11 +838,14 @@ export function PayFeesModal({ student, indexes, onSavePayment, onClose }) {
 }
 
 export function Students({ schoolId, year, profile, currentSchool, inactiveOnly = false }) {
+  const prevYear = Number(year) > 2000 ? Number(year) - 1 : 0;
   const { items: classes, loading: classesLoading } = useScoped("classes", schoolId, year, "name");
   const { items: students, loading: studentsLoading } = useScoped("students", schoolId, year, "fullName");
   const { items: feeNames, loading: feeNamesLoading } = useScoped("feeNames", schoolId, year, "name");
   const { items: feeTypes, loading: feeTypesLoading } = useScoped("feeTypes", schoolId, year, "name");
   const { items: payments, loading: paymentsLoading } = useScoped("payments", schoolId, year, "paidAt");
+  const { items: prevClasses } = useScoped("classes", schoolId, prevYear, "name");
+  const { items: prevStudents } = useScoped("students", schoolId, prevYear, "fullName");
   const studentsFetching = classesLoading || studentsLoading || feeNamesLoading || feeTypesLoading || paymentsLoading;
   const pdfLayoutId = schoolId ? `${schoolId}_${FEES_REPORT_LAYOUT_TYPE}` : "";
   const { item: savedPdfLayout } = useDocument("pdfLayouts", pdfLayoutId, Boolean(schoolId));
@@ -888,6 +891,58 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
     () => new Map(routes.map((route) => [route.id, route])),
     [routes],
   );
+  const prevStudentLookup = useMemo(() => {
+    const classById = new Map(prevClasses.map((c) => [c.id, c]));
+    const byId = new Map();
+    const byAdm = new Map();
+    const byName = new Map();
+    const normName = (v) => String(v || "").trim().toLowerCase().replace(/\s+/g, " ");
+    prevStudents.forEach((s) => {
+      byId.set(s.id, s);
+      const adm = String(s.admissionNumber || "").trim().toLowerCase();
+      if (adm && adm !== "0") byAdm.set(adm, s);
+      const nk = normName(s.fullName);
+      if (nk && !byName.has(nk)) byName.set(nk, s);
+    });
+    const findMatch = (studentLike) => {
+      if (!studentLike) return null;
+      if (studentLike.promotedFromStudentId && byId.has(studentLike.promotedFromStudentId)) {
+        const matched = byId.get(studentLike.promotedFromStudentId);
+        return {
+          student: matched,
+          year: Number(studentLike.promotedFromYear || matched?.year || prevYear),
+          className: studentLike.promotedFromClassName || classById.get(matched?.classId)?.name || matched?.className || "",
+        };
+      }
+      const adm = String(studentLike.admissionNumber || "").trim().toLowerCase();
+      const hasAdm = Boolean(adm && adm !== "0");
+      let matched = hasAdm ? byAdm.get(adm) : null;
+      if (!matched) {
+        const cand = byName.get(normName(studentLike.fullName));
+        if (cand) {
+          const candAdm = String(cand.admissionNumber || "").trim().toLowerCase();
+          const hasCandAdm = Boolean(candAdm && candAdm !== "0");
+          if (!hasAdm || !hasCandAdm || adm === candAdm) matched = cand;
+        }
+      }
+      if (!matched) {
+        if (studentLike.promotedFromStudentId || Number(studentLike.promotedFromYear || 0) > 0) {
+          return {
+            student: null,
+            year: Number(studentLike.promotedFromYear || prevYear),
+            className: studentLike.promotedFromClassName || "",
+          };
+        }
+        return null;
+      }
+      return {
+        student: matched,
+        year: Number(matched.year || prevYear),
+        className: classById.get(matched.classId)?.name || matched.className || "",
+      };
+    };
+    return { findMatch };
+  }, [prevClasses, prevStudents, prevYear]);
 
   useEffect(() => {
     setClassFilter("");
@@ -1112,6 +1167,7 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
             || routes.find((r) => normalizeCsvKey(r.routeCode) === normalizeCsvKey(rawRouteValue)))
           : null;
         const studentRef = doc(collection(db, "students"));
+        const prevMatch = prevStudentLookup.findMatch({ admissionNumber, fullName: capitalizeEach(fullName) });
         const studentPayload = {
           fullName: capitalizeEach(fullName),
           admissionNumber,
@@ -1128,6 +1184,14 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
           status: csvValue(row, headerMap, "delete_status") === "1" ? "inactive" : "active",
           schoolId,
           year: Number(year),
+          ...(prevMatch
+            ? {
+                promotedFromStudentId: prevMatch.student?.id || "",
+                promotedFromYear: prevMatch.year,
+                promotedFromClassName: prevMatch.className || "",
+                promotedAt: serverTimestamp(),
+              }
+            : {}),
           createdAt: serverTimestamp(),
         };
         if (explicitFeeSelection) {
@@ -1304,6 +1368,7 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
           batchState.batch.update(studentRef, studentUpdate);
           updatedStudents += 1;
         } else {
+          const prevMatch = prevStudentLookup.findMatch({ admissionNumber, fullName: capitalizeEach(fullName) });
           batchState.batch.set(studentRef, {
             fullName: capitalizeEach(fullName),
             admissionNumber,
@@ -1319,6 +1384,14 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
             status: csvValue(row, headerMap, "delete_status") === "1" ? "inactive" : "active",
             schoolId,
             year: Number(year),
+            ...(prevMatch
+              ? {
+                  promotedFromStudentId: prevMatch.student?.id || "",
+                  promotedFromYear: prevMatch.year,
+                  promotedFromClassName: prevMatch.className || "",
+                  promotedAt: serverTimestamp(),
+                }
+              : {}),
             createdAt: serverTimestamp(),
           });
           importedStudents += 1;
@@ -1376,7 +1449,22 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
 
   async function saveNewStudent(formPayload) {
     const studentData = cleanStudentPayload(formPayload);
-    const docRef = await addDoc(collection(db, "students"), { ...studentData, status: "active", schoolId, year: Number(year), createdAt: serverTimestamp() });
+    const prevMatch = prevStudentLookup.findMatch(studentData);
+    const docRef = await addDoc(collection(db, "students"), {
+      ...studentData,
+      status: "active",
+      schoolId,
+      year: Number(year),
+      ...(prevMatch
+        ? {
+            promotedFromStudentId: prevMatch.student?.id || "",
+            promotedFromYear: prevMatch.year,
+            promotedFromClassName: prevMatch.className || "",
+            promotedAt: serverTimestamp(),
+          }
+        : {}),
+      createdAt: serverTimestamp(),
+    });
     recordActivity({
       action: "students.created",
       actor: profile,
@@ -1517,10 +1605,14 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
       const routeDisplay = matchedRoute
         ? `${matchedRoute.name} (${matchedRoute.routeCode})`
         : (student.routeId && student.routeName ? `${student.routeName} (${student.routeCode || "Route"})` : "");
-      summaryMap.set(student.id, { expected, paid, hasBalance, classLabel: classLabelText, needsRoute, routeDisplay });
+      const prevMatch = prevStudentLookup.findMatch(student);
+      const promotedFromLabel = prevMatch
+        ? `Promoted from ${prevMatch.year}${prevMatch.className ? ` (${prevMatch.className})` : ""}`
+        : "";
+      summaryMap.set(student.id, { expected, paid, hasBalance, classLabel: classLabelText, needsRoute, routeDisplay, promotedFromLabel });
     });
     return { activeStudents: active, inactiveStudents: inactive, studentSummaryById: summaryMap };
-  }, [students, indexes, routes]);
+  }, [students, indexes, routes, prevStudentLookup]);
 
   const visibleStudents = showInactiveStudents ? inactiveStudents : activeStudents;
   const shown = useMemo(() => {
@@ -1546,6 +1638,9 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
     return [
       <div>
         <strong>{student.fullName}</strong>
+        {meta.promotedFromLabel ? (
+          <div className="muted" style={{ fontSize: "12px", color: "#047857" }}>{meta.promotedFromLabel}</div>
+        ) : null}
         {meta.routeDisplay ? (
           <div className="muted" style={{ fontSize: "12px" }}>Route: {meta.routeDisplay}</div>
         ) : meta.needsRoute ? (

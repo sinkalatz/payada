@@ -60,7 +60,7 @@ export default defineConfig(() => {
       watch: process.env.DISABLE_HMR === "true" ? null : {},
       proxy: {
         "/api": {
-          target: `http://127.0.0.1:${process.env.BACKEND_PORT || 4000}`,
+          target: `http://127.0.0.1:${process.env.BACKEND_PORT || 4003}`,
           changeOrigin: true,
         },
       },
@@ -70,7 +70,7 @@ export default defineConfig(() => {
       port: 4173,
       proxy: {
         "/api": {
-          target: `http://127.0.0.1:${process.env.BACKEND_PORT || 4000}`,
+          target: `http://127.0.0.1:${process.env.BACKEND_PORT || 4003}`,
           changeOrigin: true,
         },
       },
