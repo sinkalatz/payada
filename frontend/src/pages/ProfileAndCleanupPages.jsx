@@ -1,9 +1,9 @@
 import React, { useState } from "react";
 import { KeyRound, Trash2, UserRound } from "lucide-react";
 import { EmailAuthProvider, GoogleAuthProvider, linkWithCredential, reauthenticateWithCredential, reauthenticateWithPopup, updatePassword, updateProfile } from "firebase/auth";
-import { changeSqlPassword, collection, db, doc, getDocs, query, serverTimestamp, updateDoc, where, writeBatch } from "../services/dbClient";
+import { changeSqlPassword, clearDbClientCaches, collection, db, doc, getDocs, query, serverTimestamp, updateDoc, where, writeBatch } from "../services/dbClient";
 import { auth } from "../services/firebase";
-import { Loader, Panel } from "../components/UiPrimitives";
+import { ConfirmActionModal, Loader, Panel } from "../components/UiPrimitives";
 import { formatAuthError } from "./AuthPages";
 import {
   capitalizeEach,
@@ -160,12 +160,14 @@ export function ProfilePage({ user, profile, currentSchool }) {
 }
 
 export async function deleteCollectionBySchool(collectionName, schoolId) {
+  clearDbClientCaches(collectionName);
   const snapshot = await getDocs(query(collection(db, collectionName), where("schoolId", "==", schoolId)));
   let deleted = 0;
   let batch = writeBatch(db);
   let count = 0;
   for (const item of snapshot.docs) {
-    batch.delete(item.ref);
+    const targetRef = item.ref || doc(db, collectionName, item.id);
+    batch.delete(targetRef);
     count += 1;
     deleted += 1;
     if (count >= 430) {
@@ -175,6 +177,7 @@ export async function deleteCollectionBySchool(collectionName, schoolId) {
     }
   }
   if (count > 0) await batch.commit();
+  clearDbClientCaches(collectionName);
   return deleted;
 }
 
@@ -182,24 +185,33 @@ export function DataCleanup({ schools, profile }) {
   const [schoolId, setSchoolId] = useState("");
   const [cleanupMode, setCleanupMode] = useState("payments");
   const [confirmText, setConfirmText] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const selectedSchool = schools.find((school) => school.id === schoolId);
   const requiredConfirm = cleanupMode === "all" ? "DELETE ALL" : "DELETE PAYMENTS";
   const ready = Boolean(schoolId && confirmText.trim().toUpperCase() === requiredConfirm);
+  const actionLabel = cleanupMode === "all" ? "students and payments" : "payments only";
 
-  async function runCleanup(event) {
+  function requestCleanup(event) {
     event.preventDefault();
     setMessage("");
     setError("");
+    if (!schoolId) {
+      setError("Select a school first.");
+      return;
+    }
     if (!ready) {
       setError(`Type ${requiredConfirm} to confirm.`);
       return;
     }
-    const actionLabel = cleanupMode === "all" ? "students and payments" : "payments only";
-    const confirmed = window.confirm(`This will permanently delete ${actionLabel} for ${selectedSchool?.name || "the selected school"}. Continue?`);
-    if (!confirmed) return;
+    setConfirmOpen(true);
+  }
+
+  async function executeCleanup() {
+    setMessage("");
+    setError("");
     setBusy(true);
     try {
       const deletedPayments = await deleteCollectionBySchool("payments", schoolId);
@@ -218,8 +230,10 @@ export function DataCleanup({ schools, profile }) {
       });
       setMessage(`Deleted ${deletedPayments} payments${cleanupMode === "all" ? ` and ${deletedStudents} students` : ""}.`);
       setConfirmText("");
+      setConfirmOpen(false);
     } catch (err) {
       setError(err.message || "Cleanup failed.");
+      setConfirmOpen(false);
     } finally {
       setBusy(false);
     }
@@ -235,7 +249,7 @@ export function DataCleanup({ schools, profile }) {
             <span>Use this only when you intentionally want to clear payments or students for one school. This cannot be undone.</span>
           </div>
         </div>
-        <form className="form-stack" onSubmit={runCleanup}>
+        <form className="form-stack" onSubmit={requestCleanup}>
           <label>School
             <select required value={schoolId} onChange={(event) => {
               setSchoolId(event.target.value);
@@ -271,11 +285,23 @@ export function DataCleanup({ schools, profile }) {
           </label>
           {error && <p className="error">{error}</p>}
           {message && <p className="success">{message}</p>}
-          <button className="action-button danger-button cleanup-submit" disabled={!ready || busy}>
+          <button type="submit" className="action-button danger-button cleanup-submit" disabled={!ready || busy}>
             {busy ? <Loader small /> : <Trash2 size={17} />} Delete selected data
           </button>
         </form>
       </Panel>
+
+      {confirmOpen && (
+        <ConfirmActionModal
+          title="Confirm permanent data cleanup"
+          message={`This will permanently delete ${actionLabel} for ${selectedSchool?.name || "the selected school"}. This action cannot be undone. Continue?`}
+          confirmLabel="Delete permanently"
+          danger
+          busy={busy}
+          onConfirm={executeCleanup}
+          onClose={() => !busy && setConfirmOpen(false)}
+        />
+      )}
     </section>
   );
 }

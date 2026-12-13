@@ -382,7 +382,7 @@ export async function restoreSessionFromServer({ force = false } = {}) {
       if (json.profile && typeof json.profile === "object") {
         const docId = String(json.profile.docId || json.profile.uid || json.user.uid);
         docSnapCache.set(`doc:users/${docId}`, {
-          snap: makeDocSnapshot(docId, json.profile, true),
+          snap: makeDocSnapshot(docId, json.profile, true, "users"),
           at: Date.now(),
         });
       }
@@ -1455,17 +1455,18 @@ function toFbTarget(ref) {
   return parts.length ? fbQuery(base, ...parts) : base;
 }
 
-function makeDocSnapshot(id, rawData, existsFlag) {
+function makeDocSnapshot(id, rawData, existsFlag, collectionName = "") {
   const hydrated = existsFlag && rawData ? hydrateNeonValue(rawData) : undefined;
   return {
     id,
+    ref: collectionName ? doc(null, collectionName, id) : undefined,
     exists: () => Boolean(existsFlag),
     data: () => hydrated,
   };
 }
 
-function makeQuerySnapshot(rows) {
-  const docs = rows.map((row) => makeDocSnapshot(row.id, row.data, true));
+function makeQuerySnapshot(rows, collectionName = "") {
+  const docs = rows.map((row) => makeDocSnapshot(row.id, row.data, true, collectionName));
   return {
     docs,
     size: docs.length,
@@ -1689,7 +1690,7 @@ async function mirrorGetDoc(docRef) {
       headers: { "X-Db-Failover": "1" },
       body: JSON.stringify({ collection: docRef.collectionName, id: docRef.id }),
     });
-    return makeDocSnapshot(res.id || docRef.id, res.data, Boolean(res.exists));
+    return makeDocSnapshot(res.id || docRef.id, res.data, Boolean(res.exists), docRef.collectionName);
   });
 }
 
@@ -1709,7 +1710,7 @@ async function mirrorGetDocs(queryRef) {
         filters: serializedFilters,
       }),
     });
-    const snap = makeQuerySnapshot(res.docs || []);
+    const snap = makeQuerySnapshot(res.docs || [], queryRef.collectionName);
     if (Array.isArray(queryRef.sorts) && queryRef.sorts.length > 0) {
       snap.docs.sort((aDoc, bDoc) => {
         const aData = aDoc.data() || {};
@@ -1750,7 +1751,7 @@ export async function getDoc(docRef) {
   if (docRef.collectionName === "systemSettings" && docRef.id === "bootstrap" && !getActiveAuthUser()) {
     const res = await fetch(resolveApiUrl("/api/db/bootstrap-status"), { credentials: "include" });
     const json = await res.json().catch(() => ({ installed: true }));
-    return makeDocSnapshot("bootstrap", json.installed ? { installed: true } : null, Boolean(json.installed));
+    return makeDocSnapshot("bootstrap", json.installed ? { installed: true } : null, Boolean(json.installed), "systemSettings");
   }
   const key = makeDocCacheKey(docRef);
   return dedupeCachedRead(docSnapCache, key, async () => {
@@ -1758,7 +1759,7 @@ export async function getDoc(docRef) {
       method: "POST",
       body: JSON.stringify({ collection: docRef.collectionName, id: docRef.id }),
     });
-    return makeDocSnapshot(res.id || docRef.id, res.data, Boolean(res.exists));
+    return makeDocSnapshot(res.id || docRef.id, res.data, Boolean(res.exists), docRef.collectionName);
   });
 }
 
@@ -1981,8 +1982,14 @@ export async function deleteDoc(docRef) {
 
 export function writeBatch(_dbArg) {
   const ops = [];
+  const assertValidDocRef = (docRef) => {
+    if (!docRef || !docRef.collectionName || !docRef.id) {
+      throw new Error("Invalid document reference passed to batch operation.");
+    }
+  };
   return {
     set(docRef, data, options = {}) {
+      assertValidDocRef(docRef);
       ops.push({
         op: options?.merge ? "merge" : "set",
         docRef,
@@ -1991,6 +1998,7 @@ export function writeBatch(_dbArg) {
       });
     },
     update(docRef, data) {
+      assertValidDocRef(docRef);
       ops.push({
         op: "update",
         docRef,
@@ -1998,6 +2006,7 @@ export function writeBatch(_dbArg) {
       });
     },
     delete(docRef) {
+      assertValidDocRef(docRef);
       ops.push({
         op: "delete",
         docRef,
