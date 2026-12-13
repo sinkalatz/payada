@@ -1,0 +1,2356 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Building2, Check, Copy, Database, Download, FileDown, KeyRound, MessageCircle, Pencil, Plus, RefreshCw, Server, SlidersHorizontal, Upload } from "lucide-react";
+import { addDoc, collection, db, deleteDoc, doc, downloadSqliteBackupFile, fetchMirrorSyncStatus, fetchNeonSchemaInfo, generateExternalMigrationSql, getCurrentSyncProgress, getInstallStatus, getNeonStatus, initializeNeonTables, onSnapshot, query, subscribeSyncProgress, switchDatabaseEngine, serverTimestamp, setDoc, testInstallConnection, unifiedSignOut, updateAdminAuthConfig, updateDoc } from "../services/dbClient";
+import { isFirebaseReady, parseFirebaseConfigSnippet } from "../services/firebase";
+import { Loader, Modal, Panel, DataTable, SyncProgressCard } from "../components/UiPrimitives";
+import { formatByteSize, inspectBackupFile, restoreBackupBundle, runDatabaseBackup, runSystemBackup, triggerBlobDownload } from "../services/backup";
+import { downloadSchoolYearExcelTemplate, executeSchoolYearExcelMigration, inspectSchoolYearExcelMigration } from "../services/excelMigration";
+import {
+  DEFAULT_WHATSAPP_TEMPLATE,
+  currentYear,
+  schoolRoleOptions,
+  superRoleOptions,
+  downloadDeployArchiveFile,
+  downloadDeploySystemZipFile,
+  currentAcademicYear,
+  tokenDeadline,
+  formatCountdown,
+  makeAccessToken,
+  capitalizeEach,
+  normalizeWhatsAppNumber,
+  buildTokenMessage,
+  buildWhatsAppUrl,
+  validateLogoFile,
+  logoFileToDataUrl,
+  roleLabel,
+  friendlyUploadError,
+  recordActivity,
+  useCollection,
+  safeImageUrl,
+  money,
+  reportStatusClassName,
+} from "../utils/appHelpers";
+
+export function RegisterSchoolForm({ profile, onDone, onCancel }) {
+  const [school, setSchool] = useState({ name: "", address: "", region: "", district: "", phone: "", email: "" });
+  const [logoFile, setLogoFile] = useState(null);
+  const [schoolSaveError, setSchoolSaveError] = useState("");
+  const [savingSchool, setSavingSchool] = useState(false);
+  const [savedNotice, setSavedNotice] = useState("");
+
+  async function saveSchool(event) {
+    event.preventDefault();
+    setSchoolSaveError("");
+    setSavedNotice("");
+    const logoError = validateLogoFile(logoFile);
+    if (logoError) {
+      setSchoolSaveError(logoError);
+      return;
+    }
+    setSavingSchool(true);
+    try {
+      const logoURL = logoFile ? await logoFileToDataUrl(logoFile) : "";
+      const docRef = await addDoc(collection(db, "schools"), { ...school, logoURL, createdAt: serverTimestamp() });
+      recordActivity({
+        action: "schools.created",
+        actor: profile,
+        schoolId: docRef.id,
+        entity: "schools",
+        entityId: docRef.id,
+        details: { name: school.name, address: school.address, region: school.region, district: school.district, phone: school.phone, email: school.email, logoUploaded: Boolean(logoURL) },
+      });
+      setSchool({ name: "", address: "", region: "", district: "", phone: "", email: "" });
+      setLogoFile(null);
+      setSavedNotice(`Registered "${school.name}" successfully.`);
+      onDone?.(docRef.id);
+    } catch (err) {
+      setSchoolSaveError(friendlyUploadError(err));
+    } finally {
+      setSavingSchool(false);
+    }
+  }
+
+  return (
+    <form onSubmit={saveSchool} className="form-stack">
+      <label>School name<input required value={school.name} onChange={(e) => setSchool({ ...school, name: e.target.value })} /></label>
+      <label>Address<input value={school.address} onChange={(e) => setSchool({ ...school, address: e.target.value })} /></label>
+      <label>Region<input value={school.region} onChange={(e) => setSchool({ ...school, region: capitalizeEach(e.target.value) })} /></label>
+      <label>District<input value={school.district} onChange={(e) => setSchool({ ...school, district: capitalizeEach(e.target.value) })} /></label>
+      <label>Phone<input value={school.phone} onChange={(e) => setSchool({ ...school, phone: e.target.value })} /></label>
+      <label>Email<input type="email" value={school.email} onChange={(e) => setSchool({ ...school, email: e.target.value })} /></label>
+      <label>Logo<input type="file" accept="image/*" onChange={(e) => {
+        const file = e.target.files?.[0] || null;
+        setLogoFile(file);
+        setSchoolSaveError(validateLogoFile(file));
+      }} /></label>
+      {logoFile && <div className="logo-upload-preview"><span>{logoFile.name}</span><small>{Math.ceil(logoFile.size / 1024)} KB selected</small></div>}
+      {schoolSaveError && <p className="error">{schoolSaveError}</p>}
+      {savedNotice && <p className="success">{savedNotice}</p>}
+      <div className="row-actions">
+        <button className="primary" disabled={savingSchool || Boolean(schoolSaveError)}>{savingSchool ? <Loader small /> : <Building2 size={17} />} Save school</button>
+        {onCancel && <button type="button" className="action-button secondary-button" onClick={onCancel} disabled={savingSchool}>Cancel</button>}
+      </div>
+    </form>
+  );
+}
+
+export function RegisterSchoolModal({ profile, onClose }) {
+  return (
+    <Modal title="Register school" onClose={onClose}>
+      <RegisterSchoolForm profile={profile} onDone={onClose} onCancel={onClose} />
+    </Modal>
+  );
+}
+
+export function EditSchoolModal({ schoolItem, isSuper, profile, onClose }) {
+  const [editingSchool, setEditingSchool] = useState(() => ({ ...schoolItem }));
+  const [editingSchoolLogo, setEditingSchoolLogo] = useState(null);
+  const [schoolEditError, setSchoolEditError] = useState("");
+  const [savingSchoolDetails, setSavingSchoolDetails] = useState(false);
+
+  async function saveSchoolDetails(event) {
+    event.preventDefault();
+    setSchoolEditError("");
+    const logoError = validateLogoFile(editingSchoolLogo);
+    if (logoError) {
+      setSchoolEditError(logoError);
+      return;
+    }
+    setSavingSchoolDetails(true);
+    const update = {
+      address: editingSchool.address ?? "",
+      region: editingSchool.region ?? "",
+      district: editingSchool.district ?? "",
+      phone: editingSchool.phone ?? "",
+      email: editingSchool.email ?? "",
+      updatedAt: serverTimestamp(),
+    };
+    if (isSuper) update.name = editingSchool.name ?? "";
+
+    try {
+      if (editingSchoolLogo) {
+        update.logoURL = await logoFileToDataUrl(editingSchoolLogo);
+      }
+      await updateDoc(doc(db, "schools", editingSchool.id), update);
+      recordActivity({
+        action: "schools.updated",
+        actor: profile,
+        schoolId: editingSchool.id,
+        entity: "schools",
+        entityId: editingSchool.id,
+        details: { editedName: Boolean(isSuper), address: update.address, region: update.region, district: update.district, phone: update.phone, email: update.email, logoUpdated: Boolean(update.logoURL) },
+      });
+      onClose();
+    } catch (err) {
+      setSchoolEditError(friendlyUploadError(err));
+    } finally {
+      setSavingSchoolDetails(false);
+    }
+  }
+
+  return (
+    <Modal title="Edit school details" onClose={onClose}>
+      <form onSubmit={saveSchoolDetails} className="form-stack">
+        {safeImageUrl(editingSchool.logoURL) && (
+          <div className="logo-upload-preview logo-current-preview">
+            <img src={safeImageUrl(editingSchool.logoURL)} alt="" />
+            <div><span>Current logo</span><small>Saved on this school</small></div>
+          </div>
+        )}
+        <label>School name<input required disabled={!isSuper} className={!isSuper ? "muted-input" : ""} value={editingSchool.name || ""} onChange={(e) => setEditingSchool({ ...editingSchool, name: e.target.value })} /></label>
+        <label>Address<input value={editingSchool.address || ""} onChange={(e) => setEditingSchool({ ...editingSchool, address: e.target.value })} /></label>
+        <label>Region<input value={editingSchool.region || ""} onChange={(e) => setEditingSchool({ ...editingSchool, region: capitalizeEach(e.target.value) })} /></label>
+        <label>District<input value={editingSchool.district || ""} onChange={(e) => setEditingSchool({ ...editingSchool, district: capitalizeEach(e.target.value) })} /></label>
+        <label>Phone<input value={editingSchool.phone || ""} onChange={(e) => setEditingSchool({ ...editingSchool, phone: e.target.value })} /></label>
+        <label>Email<input type="email" value={editingSchool.email || ""} onChange={(e) => setEditingSchool({ ...editingSchool, email: e.target.value })} /></label>
+        <label>Logo<input type="file" accept="image/*" onChange={(e) => {
+          const file = e.target.files?.[0] || null;
+          setEditingSchoolLogo(file);
+          setSchoolEditError(validateLogoFile(file));
+        }} /></label>
+        {editingSchoolLogo && <div className="logo-upload-preview"><span>{editingSchoolLogo.name}</span><small>{Math.ceil(editingSchoolLogo.size / 1024)} KB selected</small></div>}
+        {schoolEditError && <p className="error">{schoolEditError}</p>}
+        <button className="primary" disabled={savingSchoolDetails || Boolean(schoolEditError)}>{savingSchoolDetails ? <Loader small /> : "Save changes"}</button>
+      </form>
+    </Modal>
+  );
+}
+
+export function WhatsappSettingsPanel({ profile, settings, externalError }) {
+  const [draft, setDraft] = useState(settings);
+  const [saved, setSaved] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  async function saveWhatsappSettings(event) {
+    event.preventDefault();
+    setSaved("");
+    setError("");
+    setSaving(true);
+    try {
+      await setDoc(doc(db, "systemSettings", "whatsapp"), {
+        enabled: Boolean(draft.enabled),
+        countryCode: normalizeWhatsAppNumber(draft.countryCode, "255"),
+        template: draft.template.trim() || DEFAULT_WHATSAPP_TEMPLATE,
+        updatedBy: profile.uid,
+        updatedAt: serverTimestamp(),
+      }, { merge: true });
+      recordActivity({
+        action: "whatsapp_settings.updated",
+        actor: profile,
+        entity: "systemSettings",
+        entityId: "whatsapp",
+        details: { enabled: Boolean(draft.enabled), countryCode: draft.countryCode },
+      });
+      setSaved("WhatsApp settings saved.");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Panel title="WhatsApp token settings" className="full-span">
+      <form onSubmit={saveWhatsappSettings} className="form-stack">
+        <label className="checkbox-line">
+          <input
+            type="checkbox"
+            checked={Boolean(draft.enabled)}
+            onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+          />
+          Enable free WhatsApp send links
+        </label>
+        <label>Default country code
+          <input
+            required
+            inputMode="numeric"
+            value={draft.countryCode}
+            onChange={(e) => setDraft({ ...draft, countryCode: e.target.value })}
+          />
+        </label>
+        <label>Token message template
+          <textarea
+            required
+            rows={3}
+            value={draft.template}
+            onChange={(e) => setDraft({ ...draft, template: e.target.value })}
+          />
+        </label>
+        <p className="notice">Free mode opens WhatsApp with the token message already written. It does not use Cloud API, Blaze, or paid services.</p>
+        {saved && <p className="success">{saved}</p>}
+        {(error || externalError) && <p className="error">{error || externalError}</p>}
+        <button className="primary" disabled={saving}>{saving ? <Loader small /> : "Save WhatsApp settings"}</button>
+      </form>
+    </Panel>
+  );
+}
+
+export function SchoolAccessTokensPanel({ schools, schoolId = "", schoolById, profile, isSuper, whatsappSettings }) {
+  const effectiveSchoolId = isSuper ? (schoolId || "") : (profile.schoolId || "");
+  const tokenFilters = effectiveSchoolId
+    ? [["status", "==", "active"], ["schoolId", "==", effectiveSchoolId]]
+    : isSuper
+      ? [["status", "==", "active"]]
+      : [["status", "==", "active"], ["schoolId", "==", "__none__"]];
+  const { items: tokens, loading: tokensLoading, error: tokensError } = useCollection("accessTokens", tokenFilters, "createdAt");
+  const [tokenSchoolId, setTokenSchoolId] = useState(effectiveSchoolId);
+  const [tokenRecipientPhone, setTokenRecipientPhone] = useState("");
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setTokenSchoolId(effectiveSchoolId);
+  }, [effectiveSchoolId]);
+
+  useEffect(() => {
+    if (!tokens.length) return undefined;
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [tokens.length]);
+
+  useEffect(() => {
+    tokens.forEach((item) => {
+      if (item.expiresAt?.toMillis?.() && item.expiresAt.toMillis() <= Date.now()) {
+        deleteDoc(doc(db, "accessTokens", item.id));
+      }
+    });
+  }, [tokens]);
+
+  const activeTokens = useMemo(
+    () => tokens.filter((item) => !item.expiresAt?.toMillis?.() || item.expiresAt.toMillis() > now),
+    [tokens, now],
+  );
+
+  async function createToken(event) {
+    event.preventDefault();
+    const code = makeAccessToken();
+    const targetSchoolId = isSuper ? tokenSchoolId : profile.schoolId;
+    const selected = schoolById.get(targetSchoolId);
+    const recipientPhone = normalizeWhatsAppNumber(tokenRecipientPhone, whatsappSettings.countryCode);
+    await setDoc(doc(db, "accessTokens", code), {
+      code,
+      schoolId: targetSchoolId,
+      schoolName: selected?.name || "",
+      status: "active",
+      expiresAt: tokenDeadline(),
+      recipientPhone,
+      createdBy: profile.uid,
+      whatsappStatus: recipientPhone && whatsappSettings.enabled ? "ready" : "not_ready",
+      createdAt: serverTimestamp(),
+    });
+    recordActivity({
+      action: "access_tokens.created",
+      actor: profile,
+      schoolId: targetSchoolId,
+      entity: "accessTokens",
+      entityId: code,
+      details: { schoolName: selected?.name || "", expiresInMinutes: 5, recipientPhoneProvided: Boolean(recipientPhone) },
+    });
+    setTokenSchoolId("");
+    setTokenRecipientPhone("");
+  }
+
+  return (
+    <Panel title="School access tokens" className="full-span">
+      {tokensError && <p className="error">{tokensError}</p>}
+      <form onSubmit={createToken} className="inline-form token-create-form">
+        {isSuper ? (
+          <select required value={tokenSchoolId} onChange={(e) => setTokenSchoolId(e.target.value)}>
+            <option value="">Select school</option>
+            {schools.map((schoolItem) => <option key={schoolItem.id} value={schoolItem.id}>{schoolItem.name}</option>)}
+          </select>
+        ) : <input value={schoolById.get(profile.schoolId)?.name || "Assigned school"} disabled />}
+        <input
+          inputMode="tel"
+          placeholder="Recipient WhatsApp number"
+          value={tokenRecipientPhone}
+          onChange={(e) => setTokenRecipientPhone(e.target.value)}
+        />
+        <button className="primary"><Plus size={17} /> Generate</button>
+      </form>
+      <DataTable
+        loading={tokensLoading}
+        loadingText="Loading access tokens..."
+        columns={["Token", "School", "Recipient", "Expires in", "Action"]}
+        rows={activeTokens.map((item) => {
+          const schoolName = item.schoolName || schoolById.get(item.schoolId)?.name || "-";
+          const message = buildTokenMessage(whatsappSettings.template, { token: item.code, schoolName });
+          const whatsappUrl = whatsappSettings.enabled ? buildWhatsAppUrl(item.recipientPhone, message, whatsappSettings.countryCode) : "";
+          return [
+            item.code,
+            schoolName,
+            item.recipientPhone || "-",
+            item.expiresAt?.toMillis?.() ? formatCountdown(item.expiresAt.toMillis() - now) : "05:00",
+            whatsappUrl ? (
+              <a
+                className="button-link"
+                href={whatsappUrl}
+                target="_blank"
+                rel="noreferrer"
+                onClick={() => recordActivity({
+                  action: "access_tokens.whatsapp_opened",
+                  actor: profile,
+                  schoolId: item.schoolId,
+                  entity: "accessTokens",
+                  entityId: item.code,
+                  details: { recipientPhone: item.recipientPhone || "" },
+                })}
+              >
+                <MessageCircle size={17} /> Send
+              </a>
+            ) : "-",
+          ];
+        })}
+      />
+    </Panel>
+  );
+}
+
+export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = null, users, activityLogs, profile, activeYear, availableYears }) {
+  const [busyMode, setBusyMode] = useState("");
+  const [backupMessage, setBackupMessage] = useState("");
+  const [backupError, setBackupError] = useState("");
+  const [dbStatus, setDbStatus] = useState({ loading: true, provider: "none", sqlConfigured: false, schemaReady: false, error: "" });
+  const [googleClientId, setGoogleClientId] = useState("");
+  const [restorePreview, setRestorePreview] = useState(null);
+  const [restoreMode, setRestoreMode] = useState("merge");
+  const [confirmDbSwitch, setConfirmDbSwitch] = useState(false);
+  const [mirrorInfo, setMirrorInfo] = useState(null);
+  const [fsSyncForm, setFsSyncForm] = useState({
+    apiKey: "",
+    authDomain: "",
+    projectId: "",
+    storageBucket: "",
+    messagingSenderId: "",
+    appId: "",
+  });
+  const [fsSnippetText, setFsSnippetText] = useState("");
+  const [migDialect, setMigDialect] = useState("postgres");
+  const [migSchoolId, setMigSchoolId] = useState(() => schoolId || schools[0]?.id || "school_1");
+  const [migYear, setMigYear] = useState(() => String(activeYear || currentYear));
+  const [migShowTableMap, setMigShowTableMap] = useState(false);
+  const [migTables, setMigTables] = useState({
+    schools: "schools",
+    classes: "classes",
+    feeNames: "fee_names",
+    bankAccounts: "bank_accounts",
+    feeTypes: "fee_types",
+    students: "students",
+    payments: "payments",
+    payrollEmployees: "payroll_employees",
+    payrollSettings: "payroll_settings",
+    payrollContributions: "payroll_contributions",
+    payrollLoans: "payroll_loans",
+    payrolls: "payrolls",
+  });
+  const [migResult, setMigResult] = useState(null);
+  const [migCopied, setMigCopied] = useState(false);
+  const [excelMigSchoolId, setExcelMigSchoolId] = useState(() => schoolId || schools[0]?.id || "");
+  const [excelMigYear, setExcelMigYear] = useState(() => String(activeYear || currentYear));
+  const [excelMigIncludeFees, setExcelMigIncludeFees] = useState(true);
+  const [excelMigIncludePayroll, setExcelMigIncludePayroll] = useState(true);
+  const [excelMigMode, setExcelMigMode] = useState("merge");
+  const [excelMigPreview, setExcelMigPreview] = useState(null);
+  const [excelMigPromoteEnabled, setExcelMigPromoteEnabled] = useState(false);
+  const [excelMigPromoteSelectedKeys, setExcelMigPromoteSelectedKeys] = useState([]);
+  const [excelMigPromoteClassMap, setExcelMigPromoteClassMap] = useState({});
+  const [excelMigShowAssessmentTable, setExcelMigShowAssessmentTable] = useState(false);
+  const [excelMigProgress, setExcelMigProgress] = useState(null);
+  const [excelMigMessage, setExcelMigMessage] = useState("");
+  const [excelMigError, setExcelMigError] = useState("");
+  const [panelSyncProgress, setPanelSyncProgress] = useState(() => getCurrentSyncProgress());
+
+  useEffect(() => {
+    if (schoolId) {
+      setExcelMigSchoolId(schoolId);
+      setMigSchoolId(schoolId);
+    } else if (!excelMigSchoolId && schools[0]?.id) {
+      setExcelMigSchoolId(schools[0].id);
+    }
+  }, [schoolId, schools]);
+
+  useEffect(() => {
+    if (activeYear) {
+      setExcelMigYear(String(activeYear));
+      setMigYear(String(activeYear));
+    }
+  }, [activeYear]);
+
+  useEffect(() => {
+    return subscribeSyncProgress((prog) => {
+      setPanelSyncProgress(prog);
+      if (!prog.active && prog.phase === "done") {
+        refreshDbStatus(true).catch(() => {});
+      }
+    });
+  }, []);
+
+  async function refreshDbStatus(force = false) {
+    setDbStatus((prev) => ({ ...prev, loading: true }));
+    const [next, installInfo, mirrorRes] = await Promise.all([
+      getNeonStatus(force),
+      getInstallStatus(force).catch(() => ({})),
+      fetchMirrorSyncStatus().catch(() => null),
+    ]);
+    setDbStatus({ loading: false, ...next });
+    if (mirrorRes) {
+      setMirrorInfo(mirrorRes);
+    }
+    if (typeof installInfo.googleClientId === "string") {
+      setGoogleClientId(installInfo.googleClientId);
+    }
+    if (installInfo.firebaseConfig && typeof installInfo.firebaseConfig === "object") {
+      setFsSyncForm({
+        apiKey: installInfo.firebaseConfig.apiKey || "",
+        authDomain: installInfo.firebaseConfig.authDomain || "",
+        projectId: installInfo.firebaseConfig.projectId || "",
+        storageBucket: installInfo.firebaseConfig.storageBucket || "",
+        messagingSenderId: installInfo.firebaseConfig.messagingSenderId || "",
+        appId: installInfo.firebaseConfig.appId || "",
+      });
+    }
+  }
+
+  useEffect(() => {
+    refreshDbStatus(true);
+    function handleDatabasesSynced(event) {
+      refreshDbStatus(true);
+      if (event?.detail?.message) {
+        setBackupMessage(event.detail.message);
+      }
+    }
+    window.addEventListener("sfs-databases-synced", handleDatabasesSynced);
+    return () => window.removeEventListener("sfs-databases-synced", handleDatabasesSynced);
+  }, []);
+
+  async function handleDatabaseBackup() {
+    if (busyMode) return;
+    setBusyMode("database");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const result = await runDatabaseBackup({
+        profile,
+        preloaded: { schools, users, activityLogs },
+      });
+      const seconds = (result.durationMs / 1000).toFixed(2);
+      const partialNote = result.failedCollections.length
+        ? ` (${result.failedCollections.length} collection(s) skipped)`
+        : "";
+      setBackupMessage(
+        `Data backup ready: ${result.filename} (${result.totalDocuments} records across ${result.totalCollections} collections, ${formatByteSize(result.sizeBytes)}, ${seconds}s)${partialNote}.`,
+      );
+    } catch (err) {
+      setBackupError(err?.message || "Failed to create data backup.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleSystemBackup() {
+    if (busyMode) return;
+    setBusyMode("system");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const result = await runSystemBackup({
+        profile,
+        preloaded: { schools, users },
+        activeYear,
+        availableYears,
+      });
+      const seconds = (result.durationMs / 1000).toFixed(2);
+      const partialNote = result.failedCollections.length
+        ? ` (${result.failedCollections.length} collection(s) skipped)`
+        : "";
+      setBackupMessage(
+        `System backup ready: ${result.filename} (${result.totalDocuments} system config records, ${formatByteSize(result.sizeBytes)}, ${seconds}s)${partialNote}.`,
+      );
+    } catch (err) {
+      setBackupError(err?.message || "Failed to create system backup.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleDownloadDeployZip(target = "server") {
+    if (busyMode) return;
+    const modeKey =
+      target === "frontend" ? "frontend_zip" : target === "backend" ? "backend_zip" : "deploy_zip";
+    setBusyMode(modeKey);
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const res = await downloadDeployArchiveFile(target);
+      setBackupMessage(`Downloaded ${res.filename} (${formatByteSize(res.sizeBytes)}).`);
+    } catch (err) {
+      setBackupError(err?.message || "Failed to download deployment ZIP.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleSelectRestoreFile(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setBusyMode("inspect_restore");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const parsed = await inspectBackupFile(file);
+      setRestorePreview(parsed);
+      setRestoreMode("merge");
+    } catch (err) {
+      setRestorePreview(null);
+      setBackupError(err?.message || "Could not read backup file.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!restorePreview || busyMode) return;
+    setBusyMode("restore");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const res = await restoreBackupBundle({
+        collections: restorePreview.collections,
+        mode: restoreMode,
+      });
+      const restoredTotal = Object.values(res.restoredCounts || {}).reduce((sum, n) => sum + Number(n || 0), 0);
+      const colCount = Object.keys(res.restoredCounts || {}).length;
+      setBackupMessage(
+        `Restore complete (${restoreMode}): restored ${restoredTotal} records across ${colCount} collections with exact IDs preserved.`,
+      );
+      setRestorePreview(null);
+    } catch (err) {
+      setBackupError(err?.message || "Failed to restore backup.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleDownloadNeonSql(targetProvider) {
+    if (busyMode) return;
+    setBusyMode("neon_sql");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const resolved =
+        targetProvider ||
+        (dbStatus.provider === "mysql" ? "mysql" : dbStatus.provider === "sqlite" ? "sqlite" : "postgres");
+      const info = await fetchNeonSchemaInfo(resolved);
+      const filename =
+        resolved === "mysql"
+          ? "school-fees-mysql-schema.sql"
+          : resolved === "sqlite"
+            ? "school-fees-sqlite-schema.sql"
+            : "school-fees-postgres-schema.sql";
+      const sqlBlob = new Blob([info.sql || ""], { type: "application/sql;charset=utf-8" });
+      triggerBlobDownload(sqlBlob, filename);
+      setBackupMessage(`Downloaded ${filename} (${info.tables?.length || 19} tables ready).`);
+    } catch (err) {
+      setBackupError(err?.message || "Failed to download SQL schema.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleInitNeonTables() {
+    if (busyMode) return;
+    setBusyMode("neon_init");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const res = await initializeNeonTables();
+      await refreshDbStatus(true);
+      const totalRows = Object.values(res.counts || {}).reduce((sum, n) => sum + Number(n || 0), 0);
+      setBackupMessage(`Storage tables verified (${res.tables || 19} tables, ${totalRows} total records).`);
+    } catch (err) {
+      setBackupError(err?.message || "Failed to verify storage tables.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  function handleMigrateToNeon() {
+    if (busyMode) return;
+    setBackupMessage("");
+    setBackupError("");
+    window.dispatchEvent(new CustomEvent("sfs-open-sync-review", { detail: { interactiveSignIn: true } }));
+  }
+
+  async function handleSaveGoogleOAuth(event) {
+    event.preventDefault();
+    if (busyMode) return;
+    setBusyMode("oauth_save");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      await updateAdminAuthConfig({ googleClientId: googleClientId.trim() });
+      setBackupMessage(
+        googleClientId.trim()
+          ? "Saved Google OAuth Client ID for Google Sign-In."
+          : "Cleared Google OAuth Client ID.",
+      );
+    } catch (err) {
+      setBackupError(err?.message || "Failed to update Google OAuth Client ID.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleSwitchDatabase() {
+    if (busyMode) return;
+    setBusyMode("db_switch");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      await switchDatabaseEngine();
+      await unifiedSignOut();
+      window.location.reload();
+    } catch (err) {
+      setBackupError(err?.message || "Failed to open database switcher.");
+      setConfirmDbSwitch(false);
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  function handleSyncMirrorDatabases() {
+    if (busyMode) return;
+    setBackupMessage("");
+    setBackupError("");
+    window.dispatchEvent(new CustomEvent("sfs-open-sync-review", { detail: { interactiveSignIn: true } }));
+  }
+
+  function handlePasteFsSnippet(rawText) {
+    setFsSnippetText(rawText);
+    const parsed = parseFirebaseConfigSnippet(rawText);
+    if (!parsed) return;
+    setFsSyncForm((prev) => ({
+      apiKey: parsed.apiKey || prev.apiKey,
+      authDomain: parsed.authDomain || prev.authDomain,
+      projectId: parsed.projectId || prev.projectId,
+      storageBucket: parsed.storageBucket || prev.storageBucket,
+      messagingSenderId: parsed.messagingSenderId || prev.messagingSenderId,
+      appId: parsed.appId || prev.appId,
+    }));
+  }
+
+  async function handleSaveFirestoreSyncConfig(event) {
+    event.preventDefault();
+    if (busyMode) return;
+    setBusyMode("fs_save");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const cleanCfg = {
+        apiKey: fsSyncForm.apiKey.trim(),
+        authDomain: fsSyncForm.authDomain.trim(),
+        projectId: fsSyncForm.projectId.trim(),
+        storageBucket: fsSyncForm.storageBucket.trim(),
+        messagingSenderId: fsSyncForm.messagingSenderId.trim(),
+        appId: fsSyncForm.appId.trim(),
+      };
+      if (!cleanCfg.apiKey || !cleanCfg.authDomain || !cleanCfg.projectId || !cleanCfg.appId) {
+        throw new Error("Enter apiKey, authDomain, projectId, and appId (or paste the firebaseConfig snippet above).");
+      }
+      await testInstallConnection({ provider: "firebase", firebaseConfig: cleanCfg });
+      await updateAdminAuthConfig({ firebaseConfig: cleanCfg });
+      await refreshDbStatus(true);
+      setBackupMessage(
+        `Verified and connected Cloud Firestore Sync (${cleanCfg.projectId}). Click "Review & Sync SQLite <-> Firestore" to inspect and approve sync without data loss.`,
+      );
+      window.dispatchEvent(new CustomEvent("sfs-open-sync-review", { detail: { interactiveSignIn: true } }));
+    } catch (err) {
+      setBackupError(err?.message || "Failed to verify Cloud Firestore Sync configuration.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  function handlePullAndSyncFirestore() {
+    if (busyMode) return;
+    setBackupMessage("");
+    setBackupError("");
+    window.dispatchEvent(new CustomEvent("sfs-open-sync-review", { detail: { interactiveSignIn: true } }));
+  }
+
+  async function handleDownloadSqliteBackup() {
+    if (busyMode) return;
+    setBusyMode("mirror_download");
+    setBackupMessage("");
+    setBackupError("");
+    try {
+      const blob = await downloadSqliteBackupFile();
+      triggerBlobDownload(blob, "school-fees-backup.sqlite");
+      setBackupMessage(`Downloaded local SQLite backup (${formatByteSize(blob.size)}).`);
+    } catch (err) {
+      setBackupError(err?.message || "Failed to download SQLite backup file.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleGenerateMigrationSql() {
+    if (busyMode) return;
+    setBusyMode("migration_sql");
+    setBackupMessage("");
+    setBackupError("");
+    setMigCopied(false);
+    try {
+      const res = await generateExternalMigrationSql({
+        dialect: migDialect,
+        defaultSchoolId: migSchoolId.trim() || "school_1",
+        defaultYear: Number(migYear || activeYear || currentYear),
+        tables: migTables,
+      });
+      setMigResult(res);
+      setBackupMessage(
+        `Generated ${res.dialect.toUpperCase()} extraction SQL (${res.collectionsIncluded?.length || 12} collections mapped cleanly to our backup schema).`,
+      );
+    } catch (err) {
+      setBackupError(err?.message || "Failed to generate migration SQL.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleCopyMigrationSql() {
+    if (!migResult?.sql || !navigator?.clipboard?.writeText) return;
+    try {
+      await navigator.clipboard.writeText(migResult.sql);
+      setMigCopied(true);
+      window.setTimeout(() => setMigCopied(false), 1800);
+    } catch {
+      setBackupError("Clipboard write is blocked by your browser. Use Download .sql instead.");
+    }
+  }
+
+  function handleDownloadMigrationSql() {
+    if (!migResult?.sql) return;
+    const blob = new Blob([migResult.sql], { type: "application/sql;charset=utf-8" });
+    triggerBlobDownload(blob, migResult.filename || `school-fees-pull-${migResult.dialect}.sql`);
+  }
+
+  const selectedExcelSchool = schools.find((s) => s.id === excelMigSchoolId) || currentSchool || schools[0] || null;
+  const excelYearOptions = useMemo(() => {
+    const schoolYears = Array.isArray(selectedExcelSchool?.academicYears) ? selectedExcelSchool.academicYears : [];
+    const baseYears = [
+      ...schoolYears,
+      ...(Array.isArray(availableYears) ? availableYears : []),
+      activeYear,
+      currentYear - 2,
+      currentYear - 1,
+      currentYear,
+      currentYear + 1,
+    ]
+      .map((y) => Number(y))
+      .filter((y) => Number.isFinite(y) && y >= 2000 && y <= 2100);
+    return Array.from(new Set(baseYears)).sort((a, b) => b - a);
+  }, [selectedExcelSchool, availableYears, activeYear]);
+
+  async function handleDownloadExcelTemplate(templateMode) {
+    if (busyMode) return;
+    if (!selectedExcelSchool?.id) {
+      setExcelMigError("Select a target school before downloading an Excel template.");
+      return;
+    }
+    const targetYr = Number(excelMigYear);
+    if (!Number.isFinite(targetYr) || targetYr < 2000 || targetYr > 2100) {
+      setExcelMigError("Enter a valid academic year (e.g., 2026).");
+      return;
+    }
+    if (!excelMigIncludeFees && !excelMigIncludePayroll) {
+      setExcelMigError("Select at least one migration scope (School Fees or Payroll).");
+      return;
+    }
+    setBusyMode(templateMode === "existing" ? "excel_export" : "excel_template");
+    setExcelMigError("");
+    setExcelMigMessage("");
+    try {
+      const res = await downloadSchoolYearExcelTemplate({
+        school: selectedExcelSchool,
+        year: targetYr,
+        mode: templateMode,
+        includeFees: excelMigIncludeFees,
+        includePayroll: excelMigIncludePayroll,
+      });
+      setExcelMigMessage(
+        templateMode === "existing"
+          ? `Downloaded prefilled Excel workbook "${res.filename}" for ${res.schoolName} (${res.year}).`
+          : `Downloaded blank Excel migration template "${res.filename}" for ${res.schoolName} (${res.year}).`,
+      );
+    } catch (err) {
+      setExcelMigError(err?.message || "Failed to generate Excel migration template.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleSelectExcelMigrationFile(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (!selectedExcelSchool?.id) {
+      setExcelMigError("Select a target school before uploading an Excel workbook.");
+      return;
+    }
+    const targetYr = Number(excelMigYear);
+    if (!Number.isFinite(targetYr) || targetYr < 2000 || targetYr > 2100) {
+      setExcelMigError("Enter a valid target academic year before uploading.");
+      return;
+    }
+    setBusyMode("excel_inspect");
+    setExcelMigError("");
+    setExcelMigMessage("");
+    setExcelMigProgress(null);
+    try {
+      const inspected = await inspectSchoolYearExcelMigration(file, {
+        targetSchoolId: selectedExcelSchool.id,
+        targetYear: targetYr,
+      });
+      setExcelMigPreview(inspected);
+      setExcelMigMode("merge");
+      const assessments = inspected?.feeAndPromotionAnalysis?.studentAssessments || [];
+      const eligible = assessments.filter((item) => item.eligibleForPromotion);
+      const classMap = {};
+      eligible.forEach((item) => {
+        classMap[item.rowKey] = item.suggestedNextClassName || "";
+      });
+      setExcelMigPromoteEnabled(false);
+      setExcelMigPromoteSelectedKeys(eligible.map((item) => item.rowKey));
+      setExcelMigPromoteClassMap(classMap);
+      setExcelMigShowAssessmentTable(assessments.length > 0 && assessments.length <= 25);
+    } catch (err) {
+      setExcelMigPreview(null);
+      setExcelMigPromoteEnabled(false);
+      setExcelMigPromoteSelectedKeys([]);
+      setExcelMigPromoteClassMap({});
+      setExcelMigError(err?.message || "Could not read Excel migration workbook.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
+  async function handleConfirmExcelMigrationImport() {
+    if (!excelMigPreview || busyMode) return;
+    if (!selectedExcelSchool?.id) {
+      setExcelMigError("Select a target school first.");
+      return;
+    }
+    const targetYr = Number(excelMigYear);
+    if (!Number.isFinite(targetYr) || targetYr < 2000 || targetYr > 2100) {
+      setExcelMigError("Enter a valid target academic year.");
+      return;
+    }
+    if (excelMigPromoteEnabled && excelMigPromoteSelectedKeys.length > 0) {
+      const missingClass = excelMigPromoteSelectedKeys.find((k) => !String(excelMigPromoteClassMap[k] || "").trim());
+      if (missingClass) {
+        setExcelMigError("Select or enter the Next Year Class for every student chosen for promotion.");
+        return;
+      }
+    }
+    setBusyMode("excel_import");
+    setExcelMigError("");
+    setExcelMigMessage("");
+    setExcelMigProgress({ percent: 4, message: "Preparing Excel import..." });
+    try {
+      const res = await executeSchoolYearExcelMigration({
+        preview: excelMigPreview,
+        targetSchoolId: selectedExcelSchool.id,
+        targetYear: targetYr,
+        mode: excelMigMode,
+        profile,
+        promotionOptions: excelMigPromoteEnabled
+          ? {
+              enabled: true,
+              selectedKeys: excelMigPromoteSelectedKeys,
+              targetClassesByKey: excelMigPromoteClassMap,
+            }
+          : null,
+        onProgress: (prog) => setExcelMigProgress(prog),
+      });
+      const promotedNote = res.promotedCount > 0
+        ? ` • ${res.promotedCount} fee-cleared student(s) promoted to ${res.promotedYear}`
+        : "";
+      const summaryMsg = `Excel migration completed for ${selectedExcelSchool.name} (${res.year}): ${res.totalCreated} created, ${res.totalUpdated} updated, ${res.totalSkipped} skipped${promotedNote}.`;
+      setExcelMigMessage(summaryMsg);
+      setBackupMessage(summaryMsg);
+      setExcelMigPreview(null);
+      setExcelMigPromoteEnabled(false);
+      setExcelMigPromoteSelectedKeys([]);
+      setExcelMigPromoteClassMap({});
+    } catch (err) {
+      setExcelMigError(err?.message || "Failed to import Excel migration workbook.");
+    } finally {
+      setBusyMode("");
+      setExcelMigProgress(null);
+    }
+  }
+
+  const isSqlLive = dbStatus.provider !== "firebase" && dbStatus.provider !== "none" && dbStatus.schemaReady;
+
+  return (
+    <Panel title="Backup, Restore & Sign-In Settings" className="full-span">
+      <div className="backup-panel-body">
+        <div className="backup-button-grid">
+          <div className="backup-card">
+            <div>
+              <strong>Active Primary Database</strong>
+              <small>
+                <strong>Engine:</strong> {mirrorInfo?.primaryLabel || dbStatus.provider || <span className="loading-inline"><Loader small /> Checking...</span>}
+                <br />
+                <strong>Target:</strong> <code>{mirrorInfo?.primaryTarget || (dbStatus.loading ? <span className="loading-inline"><Loader small /> Checking...</span> : "Configured")}</code>
+                <br />
+                <strong>Mode:</strong>{" "}
+                {mirrorInfo?.failoverActive
+                  ? "Failover Active (Serving from SQLite Backup)"
+                  : dbStatus.schemaReady
+                    ? "Connected & Active"
+                    : dbStatus.loading
+                      ? <span className="loading-inline"><Loader small /> Verifying...</span>
+                      : "Unavailable (Failover Ready)"}
+              </small>
+            </div>
+          </div>
+          <div className="backup-card">
+            <div>
+              <strong>Local SQLite Backup &amp; Failover Database</strong>
+              <small>
+                <strong>File:</strong> <code>{mirrorInfo?.backupRelativePath || "data/school-fees-backup.sqlite"}</code>
+                <br />
+                <strong>Synced Records:</strong> {mirrorInfo?.totalMirroredRecords ?? 0}
+                {mirrorInfo?.fileSizeBytes ? ` (${formatByteSize(mirrorInfo.fileSizeBytes)})` : ""}
+                {mirrorInfo?.pendingOutboxCount ? ` • ${mirrorInfo.pendingOutboxCount} pending sync` : ""}
+                <br />
+                <strong>Last Manual Sync:</strong>{" "}
+                {mirrorInfo?.lastSyncAt ? new Date(mirrorInfo.lastSyncAt).toLocaleString() : "Ready (auto-mirror on writes)"}
+              </small>
+            </div>
+          </div>
+          <div className="backup-card">
+            <div>
+              <strong>Cloud Firestore Sync Partner</strong>
+              <small>
+                <strong>Project:</strong>{" "}
+                <code>{mirrorInfo?.firestoreProjectId || fsSyncForm.projectId || "Not connected"}</code>
+                <br />
+                <strong>Role:</strong>{" "}
+                {dbStatus.provider === "firebase"
+                  ? "Active Primary + SQLite Mirror"
+                  : mirrorInfo?.firestoreSyncConfigured || isFirebaseReady()
+                    ? "Connected for Old Data Pull & Two-Way Cloud Sync"
+                    : "Optional — Paste your firebaseConfig below to pull old data"}
+              </small>
+            </div>
+          </div>
+        </div>
+
+        <p className="notice">
+          Download compressed ZIP backups of school records and configuration, or restore an existing backup (.zip / .json)
+          with exact record IDs preserved across all 19 collections.
+        </p>
+        <div className="backup-button-grid">
+          <div className="backup-card">
+            <div>
+              <strong>Data backup</strong>
+              <small>All 19 collections: schools, students, payments, payrolls, employees, loans, users, tokens, layouts, settings, and activity logs.</small>
+            </div>
+            <button
+              type="button"
+              className="primary"
+              onClick={handleDatabaseBackup}
+              disabled={Boolean(busyMode)}
+            >
+              {busyMode === "database" ? <Loader small /> : <Database size={17} />}
+              {busyMode === "database" ? "Backing up data..." : "Backup Data"}
+            </button>
+          </div>
+          <div className="backup-card">
+            <div>
+              <strong>System backup</strong>
+              <small>System settings, schools, user roles, class/fee/payroll setup templates, and PDF/Excel layouts.</small>
+            </div>
+            <button
+              type="button"
+              className="action-button backup-system-button"
+              onClick={handleSystemBackup}
+              disabled={Boolean(busyMode)}
+            >
+              {busyMode === "system" ? <Loader small /> : <Server size={17} />}
+              {busyMode === "system" ? "Backing up system..." : "Backup System"}
+            </button>
+          </div>
+          <div className="backup-card">
+            <div>
+              <strong>Frontend ZIP (<code>dist/</code>)</strong>
+              <small>Standalone built frontend (<code>school-fees-frontend.zip</code>) for Nginx, Apache, or static hosting.</small>
+            </div>
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => handleDownloadDeployZip("frontend")}
+              disabled={Boolean(busyMode)}
+            >
+              {busyMode === "frontend_zip" ? <Loader small /> : <FileDown size={17} />}
+              {busyMode === "frontend_zip" ? "Downloading..." : "Download Frontend ZIP"}
+            </button>
+          </div>
+          <div className="backup-card">
+            <div>
+              <strong>Backend ZIP (<code>backend/</code>)</strong>
+              <small>Standalone Node.js API server (<code>school-fees-backend.zip</code>) ready to deploy on your server.</small>
+            </div>
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => handleDownloadDeployZip("backend")}
+              disabled={Boolean(busyMode)}
+            >
+              {busyMode === "backend_zip" ? <Loader small /> : <Server size={17} />}
+              {busyMode === "backend_zip" ? "Downloading..." : "Download Backend ZIP"}
+            </button>
+          </div>
+          <div className="backup-card">
+            <div>
+              <strong>Combined Server ZIP</strong>
+              <small>All-in-one package (<code>school-fees-server.zip</code>) with separated <code>frontend/dist/</code> + <code>backend/</code>.</small>
+            </div>
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => handleDownloadDeployZip("server")}
+              disabled={Boolean(busyMode)}
+            >
+              {busyMode === "deploy_zip" ? <Loader small /> : <FileDown size={17} />}
+              {busyMode === "deploy_zip" ? "Downloading ZIP..." : "Download Combined ZIP"}
+            </button>
+          </div>
+        </div>
+
+        <div className="backup-restore-card">
+          <div className="restore-header-row">
+            <div>
+              <strong>Restore backup (.zip or .json)</strong>
+              <small>
+                Restores records from any previous backup archive or External Migration SQL JSON export while preserving
+                every document ID, schoolId, classId, studentId, payment, payroll, and layout mapping.
+              </small>
+            </div>
+            <label className="action-button secondary-button" style={{ cursor: busyMode ? "not-allowed" : "pointer" }}>
+              {busyMode === "inspect_restore" ? <Loader small /> : <Upload size={16} />}
+              {busyMode === "inspect_restore" ? "Reading backup..." : "Choose Backup File"}
+              <input
+                type="file"
+                accept=".zip,.json,application/zip,application/json"
+                onChange={handleSelectRestoreFile}
+                disabled={Boolean(busyMode)}
+                hidden
+              />
+            </label>
+          </div>
+
+          {restorePreview && (
+            <div className="restore-preview-box">
+              <div>
+                <strong>{restorePreview.filename}</strong>{" "}
+                <small>
+                  ({restorePreview.backupType} backup
+                  {restorePreview.createdAt ? ` • ${new Date(restorePreview.createdAt).toLocaleString()}` : ""} • {restorePreview.totalDocuments} total records)
+                </small>
+              </div>
+              <div className="restore-collection-grid">
+                {restorePreview.summary.map((item) => (
+                  <div key={item.name} className="restore-collection-item">
+                    <span>{item.name}</span>
+                    <strong>{item.count}</strong>
+                  </div>
+                ))}
+              </div>
+              <div className="restore-actions-row">
+                <div className="restore-mode-select">
+                  <label>
+                    <input
+                      type="radio"
+                      name="restoreMode"
+                      value="merge"
+                      checked={restoreMode === "merge"}
+                      onChange={() => setRestoreMode("merge")}
+                    />
+                    Merge / Update by exact ID (Recommended)
+                  </label>
+                  <label>
+                    <input
+                      type="radio"
+                      name="restoreMode"
+                      value="replace"
+                      checked={restoreMode === "replace"}
+                      onChange={() => setRestoreMode("replace")}
+                    />
+                    Replace target collections cleanly
+                  </label>
+                </div>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="action-button secondary-button"
+                    onClick={() => setRestorePreview(null)}
+                    disabled={Boolean(busyMode)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={handleConfirmRestore}
+                    disabled={Boolean(busyMode)}
+                  >
+                    {busyMode === "restore" ? <Loader small /> : <Upload size={16} />}
+                    {busyMode === "restore"
+                      ? "Restoring..."
+                      : `Restore ${restorePreview.totalDocuments} Records`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="backup-restore-card">
+          <div className="restore-header-row">
+            <div>
+              <strong>School &amp; Academic Year Excel Migration (Download Template &amp; Upload Data)</strong>
+              <small>
+                Select a school and academic year to download a formatted Excel workbook (blank template or existing records),
+                fill or update your School Fees &amp; Payroll sheets, and upload it back strictly scoped to that school and year.
+              </small>
+            </div>
+          </div>
+
+          <div className="row-actions" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+            <label>
+              Target School
+              <select
+                value={selectedExcelSchool?.id || ""}
+                onChange={(e) => setExcelMigSchoolId(e.target.value)}
+                disabled={Boolean(busyMode)}
+              >
+                {schools.length === 0 && <option value="">No schools registered</option>}
+                {schools.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.id})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Target Academic Year
+              <input
+                type="number"
+                min={2000}
+                max={2100}
+                list="excel-mig-year-options"
+                value={excelMigYear}
+                onChange={(e) => setExcelMigYear(e.target.value)}
+                disabled={Boolean(busyMode)}
+                placeholder={String(activeYear || currentYear)}
+              />
+              <datalist id="excel-mig-year-options">
+                {excelYearOptions.map((yr) => (
+                  <option key={yr} value={String(yr)} />
+                ))}
+              </datalist>
+            </label>
+          </div>
+
+          <div className="restore-mode-select">
+            <label>
+              <input
+                type="checkbox"
+                checked={excelMigIncludeFees}
+                onChange={(e) => setExcelMigIncludeFees(e.target.checked)}
+                disabled={Boolean(busyMode)}
+              />
+              <span>Include School Fees (Classes, Fee Structure, Students, Payments)</span>
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={excelMigIncludePayroll}
+                onChange={(e) => setExcelMigIncludePayroll(e.target.checked)}
+                disabled={Boolean(busyMode)}
+              />
+              <span>Include Payroll (Employees, Setup &amp; Banks, Loans, Payroll Runs)</span>
+            </label>
+          </div>
+
+          <div className="row-actions" style={{ flexWrap: "wrap", gap: 10 }}>
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => handleDownloadExcelTemplate("blank")}
+              disabled={Boolean(busyMode) || !selectedExcelSchool?.id}
+            >
+              {busyMode === "excel_template" ? <Loader small /> : <FileDown size={16} />}
+              {busyMode === "excel_template" ? "Preparing Template..." : "Download Blank Template (.xlsx)"}
+            </button>
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => handleDownloadExcelTemplate("existing")}
+              disabled={Boolean(busyMode) || !selectedExcelSchool?.id}
+            >
+              {busyMode === "excel_export" ? <Loader small /> : <Download size={16} />}
+              {busyMode === "excel_export" ? "Exporting Data..." : "Download Existing Data in Template (.xlsx)"}
+            </button>
+            <label
+              className="primary"
+              style={{
+                cursor: busyMode || !selectedExcelSchool?.id ? "not-allowed" : "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                padding: "9px 14px",
+                borderRadius: "var(--radius-sm)",
+                fontWeight: 600,
+                opacity: busyMode || !selectedExcelSchool?.id ? 0.65 : 1,
+              }}
+            >
+              {busyMode === "excel_inspect" ? <Loader small /> : <Upload size={16} />}
+              {busyMode === "excel_inspect" ? "Reading Excel File..." : "Upload Filled Excel (.xlsx / .xls)"}
+              <input
+                type="file"
+                accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                onChange={handleSelectExcelMigrationFile}
+                disabled={Boolean(busyMode) || !selectedExcelSchool?.id}
+                hidden
+              />
+            </label>
+          </div>
+
+          {excelMigProgress && (
+            <div className="restore-preview-box">
+              <div className="restore-header-row">
+                <strong>{excelMigProgress.message || "Importing records..."}</strong>
+                <strong>{excelMigProgress.percent}%</strong>
+              </div>
+              <div style={{ width: "100%", height: 8, borderRadius: 999, background: "#e2e8f0", overflow: "hidden" }}>
+                <div
+                  style={{
+                    width: `${excelMigProgress.percent || 0}%`,
+                    height: "100%",
+                    background: "var(--primary, #2563eb)",
+                    transition: "width 0.2s ease",
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {excelMigPreview && (
+            <div className="restore-preview-box">
+              <div>
+                <strong>{excelMigPreview.filename}</strong>{" "}
+                <small>
+                  ({excelMigPreview.totalValidRows} valid rows ready for{" "}
+                  <strong>{selectedExcelSchool?.name || excelMigSchoolId}</strong> — Academic Year{" "}
+                  <strong>{excelMigYear}</strong>
+                  {excelMigPreview.totalSkippedRows > 0 ? ` • ${excelMigPreview.totalSkippedRows} empty/incomplete row(s) skipped` : ""})
+                </small>
+              </div>
+              {excelMigPreview.warnings?.length > 0 && (
+                <div className="notice" style={{ margin: 0 }}>
+                  {excelMigPreview.warnings.map((w, idx) => (
+                    <div key={idx}>{w}</div>
+                  ))}
+                </div>
+              )}
+              <div className="restore-collection-grid">
+                {excelMigPreview.sheetsSummary.map((item) => (
+                  <div key={item.key} className="restore-collection-item">
+                    <span>{item.label}</span>
+                    <strong>{item.count}</strong>
+                  </div>
+                ))}
+              </div>
+              {excelMigPreview.feeAndPromotionAnalysis && (() => {
+                const analysis = excelMigPreview.feeAndPromotionAnalysis;
+                const eligibleStudents = analysis.studentAssessments.filter((s) => s.eligibleForPromotion);
+                const selectedSet = new Set(excelMigPromoteSelectedKeys);
+                const allEligibleSelected = eligibleStudents.length > 0 && eligibleStudents.every((s) => selectedSet.has(s.rowKey));
+                return (
+                  <div className="restore-preview-box" style={{ background: "#f8fafc", border: "1px solid #cbd5e1" }}>
+                    <div className="restore-header-row">
+                      <div>
+                        <strong>Fee Completion &amp; Student Promotion Assessment ({analysis.targetYear})</strong>
+                        <small>
+                          Evaluated against required class fees: <strong>{analysis.clearedCount}</strong> fee-cleared,{" "}
+                          <strong>{analysis.partialOrUnpaidCount}</strong> owing balance
+                          {analysis.noFeeConfigCount > 0 ? `, ${analysis.noFeeConfigCount} without configured fees` : ""}
+                          {" • "}
+                          <strong>{analysis.promotedFromPriorCount}</strong> promoted from {analysis.prevYear}
+                          {analysis.alreadyPromotedCount > 0 ? ` • ${analysis.alreadyPromotedCount} already in ${analysis.nextYear}` : ""}
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="action-button secondary-button"
+                        onClick={() => setExcelMigShowAssessmentTable((prev) => !prev)}
+                      >
+                        {excelMigShowAssessmentTable ? "Hide Student Breakdown" : `View Student Breakdown (${analysis.totalStudentsEvaluated})`}
+                      </button>
+                    </div>
+
+                    {eligibleStudents.length > 0 ? (
+                      <div style={{ display: "grid", gap: 10 }}>
+                        <label style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                          <input
+                            type="checkbox"
+                            checked={excelMigPromoteEnabled}
+                            onChange={(e) => setExcelMigPromoteEnabled(e.target.checked)}
+                            disabled={Boolean(busyMode)}
+                          />
+                          <span>
+                            Option: Promote fee-cleared students to Academic Year {analysis.nextYear} on upload ({eligibleStudents.length} eligible)
+                          </span>
+                        </label>
+
+                        {excelMigPromoteEnabled && (
+                          <div style={{ display: "grid", gap: 8, padding: "10px 12px", background: "#ffffff", borderRadius: 8, border: "1px solid #e2e8f0" }}>
+                            <div className="restore-header-row">
+                              <label style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={allEligibleSelected}
+                                  onChange={() => {
+                                    setExcelMigPromoteSelectedKeys(
+                                      allEligibleSelected ? [] : eligibleStudents.map((s) => s.rowKey),
+                                    );
+                                  }}
+                                  disabled={Boolean(busyMode)}
+                                />
+                                <span>
+                                  Select all fee-cleared students ({excelMigPromoteSelectedKeys.length}/{eligibleStudents.length} selected)
+                                </span>
+                              </label>
+                            </div>
+                            <div className="table-wrap" style={{ maxHeight: 260, overflowY: "auto" }}>
+                              <table>
+                                <thead>
+                                  <tr>
+                                    <th>Promote</th>
+                                    <th>Student</th>
+                                    <th>Class ({analysis.targetYear})</th>
+                                    <th>Required Fee</th>
+                                    <th>Paid</th>
+                                    <th>Promote To Class ({analysis.nextYear})</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {eligibleStudents.map((item) => {
+                                    const isChecked = selectedSet.has(item.rowKey);
+                                    const classVal = excelMigPromoteClassMap[item.rowKey] ?? item.suggestedNextClassName ?? "";
+                                    return (
+                                      <tr key={item.rowKey}>
+                                        <td>
+                                          <input
+                                            type="checkbox"
+                                            checked={isChecked}
+                                            disabled={Boolean(busyMode)}
+                                            onChange={() => {
+                                              setExcelMigPromoteSelectedKeys((prev) => (
+                                                prev.includes(item.rowKey)
+                                                  ? prev.filter((k) => k !== item.rowKey)
+                                                  : [...prev, item.rowKey]
+                                              ));
+                                            }}
+                                          />
+                                        </td>
+                                        <td>
+                                          <strong>{item.fullName}</strong>
+                                          {item.admissionNumber ? <div className="muted" style={{ fontSize: 12 }}>{item.admissionNumber}</div> : null}
+                                        </td>
+                                        <td>{item.className}</td>
+                                        <td className="money-cell">{money.format(item.requiredFee)}</td>
+                                        <td className="money-cell">{money.format(item.totalPaid)}</td>
+                                        <td>
+                                          <input
+                                            type="text"
+                                            list="excel-mig-next-classes"
+                                            value={classVal}
+                                            disabled={!isChecked || Boolean(busyMode)}
+                                            placeholder={`Class in ${analysis.nextYear}`}
+                                            onChange={(e) => {
+                                              const nextVal = e.target.value;
+                                              setExcelMigPromoteClassMap((prev) => ({ ...prev, [item.rowKey]: nextVal }));
+                                            }}
+                                            style={{ minWidth: 150 }}
+                                          />
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                              <datalist id="excel-mig-next-classes">
+                                {(analysis.classNameChoices || []).map((cName) => (
+                                  <option key={cName} value={cName} />
+                                ))}
+                              </datalist>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <small style={{ color: "#475569" }}>
+                        {analysis.clearedCount > 0 && analysis.alreadyPromotedCount >= analysis.clearedCount
+                          ? `All fee-cleared students in this sheet are already registered in ${analysis.nextYear}.`
+                          : "No unpromoted students have completed 100% of their required fees yet. Students with remaining debt cannot be promoted."}
+                      </small>
+                    )}
+
+                    {excelMigShowAssessmentTable && analysis.studentAssessments.length > 0 && (
+                      <div className="table-wrap" style={{ maxHeight: 280, overflowY: "auto" }}>
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>Student</th>
+                              <th>Class</th>
+                              <th>From Prior Year</th>
+                              <th>Required Fee</th>
+                              <th>Paid</th>
+                              <th>Balance</th>
+                              <th>Fee Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {analysis.studentAssessments.map((item) => (
+                              <tr key={item.rowKey}>
+                                <td>
+                                  <strong>{item.fullName}</strong>
+                                  {item.admissionNumber ? <div className="muted" style={{ fontSize: 12 }}>{item.admissionNumber}</div> : null}
+                                </td>
+                                <td>{item.className}</td>
+                                <td>
+                                  {item.promotedFromPrior
+                                    ? `Yes (${item.promotedFromYear || analysis.prevYear}${item.promotedFromClassName ? ` • ${item.promotedFromClassName}` : ""})`
+                                    : "No"}
+                                </td>
+                                <td className="money-cell">{money.format(item.requiredFee)}</td>
+                                <td className="money-cell">{money.format(item.totalPaid)}</td>
+                                <td className="money-cell">{money.format(item.balance)}</td>
+                                <td>
+                                  <span className={`status-pill ${reportStatusClassName(item.feeStatus === "Paid (Cleared)" ? "Paid" : item.feeStatus)}`}>
+                                    {item.feeStatus}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              <div className="restore-actions-row">
+                <div className="restore-mode-select">
+                  <label>
+                    <input
+                      type="radio"
+                      name="excelMigMode"
+                      value="merge"
+                      checked={excelMigMode === "merge"}
+                      onChange={() => setExcelMigMode("merge")}
+                    />
+                    Merge / Update matching records (Recommended)
+                  </label>
+                  <label>
+                    <input
+                      type="radio"
+                      name="excelMigMode"
+                      value="skip_existing"
+                      checked={excelMigMode === "skip_existing"}
+                      onChange={() => setExcelMigMode("skip_existing")}
+                    />
+                    Skip existing matches &amp; insert new rows only
+                  </label>
+                </div>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="action-button secondary-button"
+                    onClick={() => {
+                      setExcelMigPreview(null);
+                      setExcelMigPromoteEnabled(false);
+                      setExcelMigPromoteSelectedKeys([]);
+                      setExcelMigPromoteClassMap({});
+                    }}
+                    disabled={Boolean(busyMode)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={handleConfirmExcelMigrationImport}
+                    disabled={Boolean(busyMode)}
+                  >
+                    {busyMode === "excel_import" ? <Loader small /> : <Upload size={16} />}
+                    {busyMode === "excel_import"
+                      ? "Importing..."
+                      : excelMigPromoteEnabled && excelMigPromoteSelectedKeys.length > 0
+                        ? `Upload ${excelMigPreview.totalValidRows} Rows & Promote ${excelMigPromoteSelectedKeys.length} Student(s)`
+                        : `Upload ${excelMigPreview.totalValidRows} Rows to ${selectedExcelSchool?.name || "School"} (${excelMigYear})`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {excelMigError && <p className="error" style={{ margin: 0 }}>{excelMigError}</p>}
+          {excelMigMessage && <p className="success" style={{ margin: 0 }}>{excelMigMessage}</p>}
+        </div>
+
+        <div className="backup-restore-card">
+          <div className="restore-header-row">
+            <div>
+              <strong>External Database Migration SQL Generator (Zero-Mismatch Import)</strong>
+              <small>
+                Moving data from another SQL database? Generate an extraction query formatted to our exact JSON backup
+                structure so exported records match 100% when uploaded into Restore Backup above.
+              </small>
+            </div>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="action-button secondary-button"
+                onClick={() => setMigShowTableMap((prev) => !prev)}
+              >
+                <SlidersHorizontal size={15} />
+                {migShowTableMap ? "Hide Source Tables" : "Customize Source Tables"}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={handleGenerateMigrationSql}
+                disabled={Boolean(busyMode)}
+              >
+                {busyMode === "migration_sql" ? <Loader small /> : <Database size={15} />}
+                {busyMode === "migration_sql" ? "Generating SQL..." : "Generate Migration SQL"}
+              </button>
+            </div>
+          </div>
+
+          <div className="row-actions" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
+            <label>
+              Source Database Engine
+              <select value={migDialect} onChange={(e) => setMigDialect(e.target.value)}>
+                <option value="postgres">PostgreSQL / Neon / Supabase</option>
+                <option value="mysql">MySQL / MariaDB</option>
+                <option value="sqlite">SQLite</option>
+              </select>
+            </label>
+            <label>
+              Default School ID
+              <input
+                list="mig-school-options"
+                value={migSchoolId}
+                onChange={(e) => setMigSchoolId(e.target.value)}
+                placeholder="school_1"
+              />
+              <datalist id="mig-school-options">
+                {schools.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.id})
+                  </option>
+                ))}
+              </datalist>
+            </label>
+            <label>
+              Default Academic Year
+              <input
+                type="number"
+                value={migYear}
+                onChange={(e) => setMigYear(e.target.value)}
+                placeholder={String(currentYear)}
+              />
+            </label>
+          </div>
+
+          {migShowTableMap && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))", gap: 8, paddingTop: 6 }}>
+              {Object.entries(migTables).map(([key, val]) => (
+                <label key={key} style={{ fontSize: "0.8rem" }}>
+                  Source table for <code>{key}</code>
+                  <input
+                    value={val}
+                    onChange={(e) => setMigTables((prev) => ({ ...prev, [key]: e.target.value }))}
+                  />
+                </label>
+              ))}
+            </div>
+          )}
+
+          {migResult?.sql && (
+            <div className="restore-preview-box">
+              <div className="restore-header-row">
+                <div>
+                  <strong>{migResult.filename}</strong>{" "}
+                  <small>
+                    Run this query in your external {migResult.dialect.toUpperCase()} database, export the output as{" "}
+                    <code>migration-backup.json</code>, and upload it in <strong>Restore backup (.zip or .json)</strong>.
+                  </small>
+                </div>
+                <div className="row-actions">
+                  <button type="button" className="action-button secondary-button" onClick={handleCopyMigrationSql}>
+                    {migCopied ? <Check size={15} /> : <Copy size={15} />}
+                    {migCopied ? "Copied SQL" : "Copy SQL"}
+                  </button>
+                  <button type="button" className="action-button secondary-button" onClick={handleDownloadMigrationSql}>
+                    <Download size={15} />
+                    Download .sql
+                  </button>
+                </div>
+              </div>
+              <textarea
+                readOnly
+                rows={11}
+                value={migResult.sql}
+                style={{ fontFamily: "monospace", fontSize: "12px", width: "100%", resize: "vertical" }}
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="backup-restore-card">
+          <div className="restore-header-row">
+            <div>
+              <strong>Local SQLite Backup Synchronization Controls</strong>
+              <small>
+                All data is continuously mirrored to local SQLite backup ({mirrorInfo?.totalMirroredRecords ?? 0} records
+                {mirrorInfo?.fileSizeBytes ? `, ${formatByteSize(mirrorInfo.fileSizeBytes)}` : ""}). If the primary
+                database fails, reads and writes continue seamlessly on SQLite and auto-sync back upon recovery
+                {mirrorInfo?.pendingOutboxCount ? ` (${mirrorInfo.pendingOutboxCount} pending sync)` : ""}.
+              </small>
+            </div>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="action-button secondary-button"
+                onClick={handleSyncMirrorDatabases}
+                disabled={Boolean(busyMode)}
+              >
+                <RefreshCw size={15} />
+                Review &amp; Sync Databases
+              </button>
+              <button
+                type="button"
+                className="action-button secondary-button"
+                onClick={handleDownloadSqliteBackup}
+                disabled={Boolean(busyMode)}
+              >
+                {busyMode === "mirror_download" ? <Loader small /> : <Download size={15} />}
+                {busyMode === "mirror_download" ? "Preparing..." : "Download .sqlite"}
+              </button>
+            </div>
+          </div>
+          {panelSyncProgress && (panelSyncProgress.active || panelSyncProgress.phase === "done") && (
+            <SyncProgressCard progress={panelSyncProgress} />
+          )}
+        </div>
+
+        {dbStatus.provider !== "firebase" && (
+          <form className="backup-restore-card" onSubmit={handleSaveFirestoreSyncConfig}>
+            <div className="restore-header-row">
+              <div>
+                <strong>Cloud Firestore Sync &amp; Old Data Recovery (SQLite &lt;-&gt; Firestore)</strong>
+                <small>
+                  Attach your Firebase project alongside {mirrorInfo?.primaryLabel || "SQLite"} so old Firestore data
+                  is inspected first and synced losslessly upon Super Admin approval.
+                </small>
+              </div>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={handlePullAndSyncFirestore}
+                  disabled={Boolean(busyMode) || (!isFirebaseReady() && !mirrorInfo?.firestoreSyncConfigured)}
+                >
+                  <RefreshCw size={15} />
+                  Review &amp; Sync SQLite &lt;-&gt; Firestore
+                </button>
+              </div>
+            </div>
+            <label>
+              Quick Paste <code>firebaseConfig</code> snippet (from Firebase Console -&gt; Project Settings -&gt; General)
+              <textarea
+                rows={3}
+                placeholder={'const firebaseConfig = {\n  apiKey: "...",\n  authDomain: "...",\n  projectId: "...",\n  appId: "..."\n};'}
+                value={fsSnippetText}
+                onChange={(e) => handlePasteFsSnippet(e.target.value)}
+                style={{ fontFamily: "monospace", fontSize: "12px" }}
+              />
+            </label>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 8 }}>
+              <label>
+                apiKey *
+                <input
+                  placeholder="AIzaSy..."
+                  value={fsSyncForm.apiKey}
+                  onChange={(e) => setFsSyncForm((prev) => ({ ...prev, apiKey: e.target.value }))}
+                />
+              </label>
+              <label>
+                authDomain *
+                <input
+                  placeholder="your-project.firebaseapp.com"
+                  value={fsSyncForm.authDomain}
+                  onChange={(e) => setFsSyncForm((prev) => ({ ...prev, authDomain: e.target.value }))}
+                />
+              </label>
+              <label>
+                projectId *
+                <input
+                  placeholder="your-project-id"
+                  value={fsSyncForm.projectId}
+                  onChange={(e) => setFsSyncForm((prev) => ({ ...prev, projectId: e.target.value }))}
+                />
+              </label>
+              <label>
+                appId *
+                <input
+                  placeholder="1:1234567890:web:..."
+                  value={fsSyncForm.appId}
+                  onChange={(e) => setFsSyncForm((prev) => ({ ...prev, appId: e.target.value }))}
+                />
+              </label>
+            </div>
+            <div className="row-actions">
+              <button type="submit" className="action-button secondary-button" disabled={Boolean(busyMode)}>
+                {busyMode === "fs_save" ? <Loader small /> : <Database size={15} />}
+                {busyMode === "fs_save" ? "Verifying & Saving..." : "Save & Verify Firestore Sync"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        <form className="backup-restore-card" onSubmit={handleSaveGoogleOAuth}>
+          <div className="restore-header-row">
+            <div>
+              <strong>Google OAuth Client ID</strong>
+              <small>
+                Enables Google Sign-In for authorized origins. Origin to authorize:{" "}
+                <code>{typeof window !== "undefined" ? window.location.origin : ""}</code>
+              </small>
+            </div>
+          </div>
+          <div className="row-actions">
+            <input
+              style={{ flex: "1 1 320px" }}
+              placeholder="123456789012-xxxxxxxxxxxxxxxx.apps.googleusercontent.com"
+              value={googleClientId}
+              onChange={(e) => setGoogleClientId(e.target.value)}
+            />
+            <button type="submit" className="action-button secondary-button" disabled={Boolean(busyMode)}>
+              {busyMode === "oauth_save" ? <Loader small /> : <KeyRound size={15} />}
+              {busyMode === "oauth_save" ? "Saving..." : "Save Google Client ID"}
+            </button>
+          </div>
+        </form>
+
+        <div className="neon-tools-row">
+          {isSqlLive && (
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={handleInitNeonTables}
+              disabled={Boolean(busyMode)}
+            >
+              {busyMode === "neon_init" ? <Loader small /> : <Database size={16} />}
+              {busyMode === "neon_init" ? "Verifying tables..." : "Verify Storage Tables (19)"}
+            </button>
+          )}
+          {isSqlLive && isFirebaseReady() && (
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={handleMigrateToNeon}
+              disabled={Boolean(busyMode)}
+            >
+              {busyMode === "neon_migrate" ? <Loader small /> : <Upload size={16} />}
+              {busyMode === "neon_migrate" ? "Syncing..." : "Sync Cloud Backup Data"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="action-button secondary-button"
+            onClick={() => handleDownloadNeonSql("postgres")}
+            disabled={Boolean(busyMode)}
+          >
+            {busyMode === "neon_sql" ? <Loader small /> : <FileDown size={16} />}
+            Download PostgreSQL Schema (.sql)
+          </button>
+          <button
+            type="button"
+            className="action-button secondary-button"
+            onClick={() => handleDownloadNeonSql("mysql")}
+            disabled={Boolean(busyMode)}
+          >
+            {busyMode === "neon_sql" ? <Loader small /> : <FileDown size={16} />}
+            Download MySQL Schema (.sql)
+          </button>
+          <button
+            type="button"
+            className="action-button secondary-button"
+            onClick={() => handleDownloadNeonSql("sqlite")}
+            disabled={Boolean(busyMode)}
+          >
+            {busyMode === "neon_sql" ? <Loader small /> : <FileDown size={16} />}
+            Download SQLite Schema (.sql)
+          </button>
+          {profile?.role === "super_admin" && !confirmDbSwitch && (
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => setConfirmDbSwitch(true)}
+              disabled={Boolean(busyMode)}
+            >
+              <Server size={16} />
+              Switch Database (Local / Cloud)
+            </button>
+          )}
+          {profile?.role === "super_admin" && confirmDbSwitch && (
+            <>
+              <button
+                type="button"
+                className="primary"
+                onClick={handleSwitchDatabase}
+                disabled={Boolean(busyMode)}
+              >
+                {busyMode === "db_switch" ? <Loader small /> : <Server size={16} />}
+                {busyMode === "db_switch" ? "Opening installer..." : "Confirm Switch Database"}
+              </button>
+              <button
+                type="button"
+                className="action-button secondary-button"
+                onClick={() => setConfirmDbSwitch(false)}
+                disabled={Boolean(busyMode)}
+              >
+                Cancel
+              </button>
+            </>
+          )}
+        </div>
+        {confirmDbSwitch && (
+          <p className="notice">
+            Switching database re-opens the setup wizard on <code>backend/server.ts</code> so you can pick a local
+            database (SQLite, MySQL, PostgreSQL) or cloud API (Neon, Supabase, Firebase). Download a ZIP backup above
+            first if you want to import existing data into the new database.
+          </p>
+        )}
+        {backupError && <p className="error">{backupError}</p>}
+        {backupMessage && <p className="success">{backupMessage}</p>}
+      </div>
+    </Panel>
+  );
+}
+
+export function Admin({
+  schools,
+  schoolsLoading = false,
+  schoolId = "",
+  currentSchool = null,
+  profile,
+  isSuper,
+  activeYear = currentAcademicYear(),
+  availableYears = [],
+  adminTab = "overview",
+  onNavigateTab,
+}) {
+  const effectiveSchoolId = isSuper ? (schoolId || "") : (profile.schoolId || "");
+  const [showAllSchoolsData, setShowAllSchoolsData] = useState(false);
+  const scopeToSchool = Boolean(effectiveSchoolId) && (!isSuper || !showAllSchoolsData);
+  const userFilters = isSuper && !scopeToSchool ? [] : isSuper ? [] : [["schoolId", "==", profile.schoolId || "__none__"]];
+  const logFilters = scopeToSchool
+    ? [["schoolId", "==", effectiveSchoolId]]
+    : isSuper
+      ? []
+      : [["schoolId", "==", profile.schoolId || "__none__"]];
+  const { items: users, loading: usersLoading, error: usersError } = useCollection("users", userFilters, "email");
+  const { items: activityLogs, loading: logsLoading, error: activityLogsError } = useCollection("activityLogs", logFilters, "createdAt");
+  const [whatsappSettings, setWhatsappSettings] = useState({
+    enabled: true,
+    countryCode: "255",
+    template: DEFAULT_WHATSAPP_TEMPLATE,
+  });
+  const [whatsappSnapshotError, setWhatsappSnapshotError] = useState("");
+  const [showRegisterSchool, setShowRegisterSchool] = useState(false);
+  const [editingSchool, setEditingSchool] = useState(null);
+  const [showActivityLogs, setShowActivityLogs] = useState(false);
+
+  const schoolById = useMemo(
+    () => new Map(schools.map((item) => [item.id, item])),
+    [schools],
+  );
+  const visibleSchools = useMemo(() => {
+    if (!isSuper) return schools.filter((item) => item.id === profile.schoolId);
+    if (scopeToSchool) return schools.filter((item) => item.id === effectiveSchoolId);
+    return schools;
+  }, [isSuper, schools, profile.schoolId, scopeToSchool, effectiveSchoolId]);
+  const visibleUsers = useMemo(
+    () =>
+      users.filter((item) => {
+        if (!isSuper && item.role === "super_admin") return false;
+        if (scopeToSchool) {
+          return item.schoolId === effectiveSchoolId || !item.schoolId;
+        }
+        return true;
+      }),
+    [users, isSuper, scopeToSchool, effectiveSchoolId],
+  );
+  const pendingOnboardingUsers = useMemo(
+    () => visibleUsers.filter((item) => item.status !== "approved"),
+    [visibleUsers],
+  );
+  const reversedLogs = useMemo(
+    () => [...activityLogs].reverse(),
+    [activityLogs],
+  );
+
+  useEffect(() => {
+    const whatsappRef = doc(db, "systemSettings", "whatsapp");
+    return onSnapshot(
+      whatsappRef,
+      (snap) => {
+        if (snap.exists()) {
+          setWhatsappSettings({
+            enabled: snap.data().enabled ?? true,
+            countryCode: snap.data().countryCode || "255",
+            template: snap.data().template || DEFAULT_WHATSAPP_TEMPLATE,
+          });
+        }
+      },
+      (err) => setWhatsappSnapshotError(err.message),
+    );
+  }, []);
+
+  const adminTabs = useMemo(
+    () => [
+      { key: "overview", label: "All Sections" },
+      { key: "register", label: "Register & Invite" },
+      { key: "approvals", label: `Staff Approvals (${pendingOnboardingUsers.length})` },
+      { key: "tokens", label: "Access Tokens" },
+      { key: "schools", label: `Schools (${visibleSchools.length})` },
+      { key: "logs", label: "Activity Logs" },
+      ...(isSuper
+        ? [
+            { key: "backup", label: "Backup & Sync" },
+            { key: "whatsapp", label: "WhatsApp Settings" },
+          ]
+        : []),
+    ],
+    [isSuper, pendingOnboardingUsers.length, visibleSchools.length],
+  );
+
+  const activeTab = adminTabs.some((t) => t.key === adminTab) ? adminTab : "overview";
+  const showAll = activeTab === "overview";
+
+  return (
+    <section className="admin-grid">
+      <div className="full-span" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+        <div className="fee-filter-buttons" role="tablist" aria-label="User and school management sections">
+          {adminTabs.map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.key}
+              className={`action-button compact-button ${activeTab === tab.key ? "filter-active-button" : "secondary-button"}`}
+              onClick={() => onNavigateTab?.(tab.key)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        {effectiveSchoolId && isSuper && (
+          <label className="checkbox-line" style={{ margin: 0 }}>
+            <input
+              type="checkbox"
+              checked={showAllSchoolsData}
+              onChange={(e) => setShowAllSchoolsData(e.target.checked)}
+            />
+            <span>Show all schools&apos; tokens, users &amp; activity logs (Current: {currentSchool?.name || "Selected school"})</span>
+          </label>
+        )}
+      </div>
+
+      {isSuper && showAll && (
+        <div className="admin-actions full-span" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+          <div className="row-actions" style={{ flexWrap: "wrap", gap: 10 }}>
+            <button className="primary" onClick={() => setShowRegisterSchool(true)}>
+              <Building2 size={17} /> Register school
+            </button>
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => downloadDeploySystemZipFile().catch(() => {})}
+              title="Download standalone system ZIP (school-fees-server.zip)"
+            >
+              <FileDown size={17} /> Download System ZIP (.zip)
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showRegisterSchool && (
+        <RegisterSchoolModal profile={profile} onClose={() => setShowRegisterSchool(false)} />
+      )}
+
+      {activeTab === "register" && (
+        <>
+          {isSuper && (
+            <Panel title="Register new school" className="full-span">
+              <RegisterSchoolForm profile={profile} />
+            </Panel>
+          )}
+          <SchoolAccessTokensPanel
+            schools={schools}
+            schoolId={scopeToSchool ? effectiveSchoolId : ""}
+            schoolById={schoolById}
+            profile={profile}
+            isSuper={isSuper}
+            whatsappSettings={whatsappSettings}
+          />
+          <Panel title="Pending staff registrations & invitations" className="full-span">
+            {usersError && <p className="error">{usersError}</p>}
+            {usersLoading && pendingOnboardingUsers.length === 0 ? (
+              <div className="loading-state-box">
+                <Loader />
+                <span>Loading pending staff registrations...</span>
+              </div>
+            ) : pendingOnboardingUsers.length === 0 ? (
+              <p className="empty-inline">No pending staff registrations right now. Generate an access token above for new staff to join after registering.</p>
+            ) : (
+              <div className="user-list">
+                {pendingOnboardingUsers.map((item) => (
+                  <UserApprovalRow key={item.id} user={item} schools={schools} profile={profile} isSuper={isSuper} />
+                ))}
+              </div>
+            )}
+          </Panel>
+        </>
+      )}
+
+      {(showAll || activeTab === "schools") && (
+        <Panel title={scopeToSchool && currentSchool?.name ? `School details (${currentSchool.name})` : "School details"} className="full-span">
+          {isSuper && activeTab === "schools" && (
+            <div className="panel-toolbar" style={{ marginBottom: 12 }}>
+              <button className="primary" onClick={() => setShowRegisterSchool(true)}>
+                <Building2 size={17} /> Register school
+              </button>
+            </div>
+          )}
+          <DataTable
+            loading={schoolsLoading}
+            loadingText="Loading schools..."
+            columns={["School", "Address", "Phone", "Email", "Logo", "Action"]}
+            rows={visibleSchools.map((schoolItem) => [
+              schoolItem.name || "-",
+              schoolItem.address || "-",
+              schoolItem.phone || "-",
+              schoolItem.email || "-",
+              safeImageUrl(schoolItem.logoURL) ? <img className="table-logo" src={safeImageUrl(schoolItem.logoURL)} alt="" /> : "-",
+              <button className="icon-button" onClick={() => setEditingSchool(schoolItem)} title="Edit school details">
+                <Pencil size={17} />
+              </button>,
+            ])}
+          />
+        </Panel>
+      )}
+      {editingSchool && (
+        <EditSchoolModal
+          key={editingSchool.id}
+          schoolItem={editingSchool}
+          isSuper={isSuper}
+          profile={profile}
+          onClose={() => setEditingSchool(null)}
+        />
+      )}
+
+      {(showAll || activeTab === "approvals") && (
+        <Panel title="Staff approvals & roles" className="full-span">
+          {usersError && <p className="error">{usersError}</p>}
+          {usersLoading && visibleUsers.length === 0 ? (
+            <div className="loading-state-box">
+              <Loader />
+              <span>Loading staff accounts...</span>
+            </div>
+          ) : (
+            <div className="user-list">
+              {visibleUsers.map((item) => (
+                <UserApprovalRow key={item.id} user={item} schools={schools} profile={profile} isSuper={isSuper} />
+              ))}
+            </div>
+          )}
+        </Panel>
+      )}
+
+      {(showAll || activeTab === "tokens") && (
+        <SchoolAccessTokensPanel
+          schools={schools}
+          schoolId={scopeToSchool ? effectiveSchoolId : ""}
+          schoolById={schoolById}
+          profile={profile}
+          isSuper={isSuper}
+          whatsappSettings={whatsappSettings}
+        />
+      )}
+
+      {isSuper && (showAll || activeTab === "whatsapp") && (
+        <WhatsappSettingsPanel
+          profile={profile}
+          settings={whatsappSettings}
+          externalError={whatsappSnapshotError}
+        />
+      )}
+
+      {(showAll || activeTab === "logs") && (
+        <Panel title="Activity logs" className="full-span">
+          <div className="panel-toolbar">
+            <button className="primary" onClick={() => setShowActivityLogs(true)}>Open activity logs</button>
+            <span>{logsLoading && activityLogs.length === 0 ? <span className="loading-inline"><Loader small /> Loading logs...</span> : `${activityLogs.length} records`}</span>
+          </div>
+          {activityLogsError && <p className="error">{activityLogsError}</p>}
+          {activeTab === "logs" && (
+            <div style={{ marginTop: 12 }}>
+              <DataTable
+                loading={logsLoading}
+                loadingText="Loading activity logs..."
+                columns={["Time", "User", "Action", "School", "IP", "Device", "Location"]}
+                items={reversedLogs}
+                getSortValue={(item, colIndex) => {
+                  if (colIndex === 0) return item.createdAt?.toMillis?.() || item.clientTime || "";
+                  if (colIndex === 1) return item.actorEmail || item.actorName || item.actorUid || "";
+                  if (colIndex === 2) return item.action || "";
+                  if (colIndex === 3) return schoolById.get(item.schoolId)?.name || item.schoolId || "";
+                  if (colIndex === 4) return item.ipAddress || "";
+                  if (colIndex === 5) return item.device?.platform || item.device?.userAgent || "";
+                  if (colIndex === 6) return item.location ? `${Number(item.location.latitude).toFixed(5)}, ${Number(item.location.longitude).toFixed(5)}` : "";
+                  return "";
+                }}
+                renderRow={(item) => [
+                  item.createdAt?.toDate?.().toLocaleString() || item.clientTime || "-",
+                  item.actorEmail || item.actorName || item.actorUid || "-",
+                  item.action || "-",
+                  schoolById.get(item.schoolId)?.name || item.schoolId || "-",
+                  item.ipAddress || "-",
+                  item.device?.platform || item.device?.userAgent || "-",
+                  item.location ? `${Number(item.location.latitude).toFixed(5)}, ${Number(item.location.longitude).toFixed(5)}` : "-",
+                ]}
+              />
+            </div>
+          )}
+        </Panel>
+      )}
+
+      {isSuper && (showAll || activeTab === "backup") && (
+        <SuperAdminBackupPanel
+          schools={schools}
+          schoolId={effectiveSchoolId}
+          currentSchool={currentSchool}
+          users={users}
+          activityLogs={activityLogs}
+          profile={profile}
+          activeYear={activeYear}
+          availableYears={availableYears}
+        />
+      )}
+
+      {showActivityLogs && (
+        <Modal title="Activity logs" onClose={() => setShowActivityLogs(false)}>
+          {activityLogsError && <p className="error">{activityLogsError}</p>}
+          <DataTable
+            loading={logsLoading}
+            loadingText="Loading activity logs..."
+            columns={["Time", "User", "Action", "School", "IP", "Device", "Location"]}
+            items={reversedLogs}
+            getSortValue={(item, colIndex) => {
+              if (colIndex === 0) return item.createdAt?.toMillis?.() || item.clientTime || "";
+              if (colIndex === 1) return item.actorEmail || item.actorName || item.actorUid || "";
+              if (colIndex === 2) return item.action || "";
+              if (colIndex === 3) return schoolById.get(item.schoolId)?.name || item.schoolId || "";
+              if (colIndex === 4) return item.ipAddress || "";
+              if (colIndex === 5) return item.device?.platform || item.device?.userAgent || "";
+              if (colIndex === 6) return item.location ? `${Number(item.location.latitude).toFixed(5)}, ${Number(item.location.longitude).toFixed(5)}` : "";
+              return "";
+            }}
+            renderRow={(item) => [
+              item.createdAt?.toDate?.().toLocaleString() || item.clientTime || "-",
+              item.actorEmail || item.actorName || item.actorUid || "-",
+              item.action || "-",
+              schoolById.get(item.schoolId)?.name || item.schoolId || "-",
+              item.ipAddress || "-",
+              item.device?.platform || item.device?.userAgent || "-",
+              item.location ? `${Number(item.location.latitude).toFixed(5)}, ${Number(item.location.longitude).toFixed(5)}` : "-",
+            ]}
+          />
+        </Modal>
+      )}
+    </section>
+  );
+}
+
+export function UserApprovalRow({ user, schools, profile, isSuper }) {
+  const [role, setRole] = useState(user.role || "staff");
+  const [schoolId, setSchoolId] = useState(user.schoolId || "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const roleOptions = isSuper ? superRoleOptions : schoolRoleOptions;
+  const canSave = isSuper
+    ? role && (role === "super_admin" || schoolId)
+    : user.status === "token_verified" && schoolId === profile.schoolId && schoolRoleOptions.includes(role);
+  const schoolName = schools.find((school) => school.id === user.schoolId)?.name;
+
+  useEffect(() => {
+    setRole(isSuper ? user.role || "staff" : "staff");
+    setSchoolId(isSuper ? user.schoolId || "" : profile.schoolId || "");
+  }, [isSuper, profile.schoolId, user.id, user.role, user.schoolId]);
+
+  async function approveUser() {
+    setError("");
+    setBusy(true);
+    try {
+      await updateDoc(doc(db, "users", user.id), {
+        status: "approved",
+        schoolId: role === "super_admin" ? null : schoolId,
+        role,
+        tokenDeadlineAt: null,
+        approvedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      recordActivity({
+        action: user.status === "approved" ? "users.role_updated" : "users.approved",
+        actor: profile,
+        schoolId: role === "super_admin" ? null : schoolId,
+        entity: "users",
+        entityId: user.id,
+        details: { targetEmail: user.email, role, previousRole: user.role || "", previousStatus: user.status || "" },
+      });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <article className="user-row">
+      <div className="user-summary">
+        <div className="user-title-row">
+          <strong>{user.name || user.email}</strong>
+          <span className={`status-pill status-${user.status || "unknown"}`}>{user.status || "unknown"}</span>
+        </div>
+        <span>{user.email}</span>
+        <div className="user-meta">
+          <span>{roleLabel(user.role || "staff")}</span>
+          {user.tokenCode && <span>Token: {user.tokenCode}</span>}
+          {(user.status === "approved" && schoolName) && <span>{schoolName}</span>}
+        </div>
+        {user.status === "pending_token" && <p className="row-note">Waiting for this user to enter a token.</p>}
+        {error && <p className="error">{error}</p>}
+      </div>
+      <div className="approval-controls">
+        <label>Role
+          <select value={role} onChange={(e) => setRole(e.target.value)} disabled={!isSuper && user.status === "approved"}>
+            {roleOptions.map((option) => <option key={option} value={option}>{roleLabel(option)}</option>)}
+          </select>
+        </label>
+        {isSuper ? (
+          <label>School
+            <select value={schoolId} onChange={(e) => setSchoolId(e.target.value)}>
+              <option value="">Assign school</option>
+              {schools.map((school) => <option key={school.id} value={school.id}>{school.name}</option>)}
+            </select>
+          </label>
+        ) : (
+          <label>School
+            <input value={schools.find((school) => school.id === profile.schoolId)?.name || "Assigned school"} disabled />
+          </label>
+        )}
+        <button className="primary" onClick={approveUser} disabled={!canSave || busy || (!isSuper && user.status === "approved")}>
+          {busy ? <Loader small /> : user.status === "approved" ? "Save user" : "Approve user"}
+        </button>
+      </div>
+    </article>
+  );
+}
+

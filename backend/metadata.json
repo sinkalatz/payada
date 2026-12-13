@@ -1,0 +1,11 @@
+{
+  "name": "School Fees Manager — Backend API",
+  "description": "Standalone TypeScript Express API server for School Fees Manager.",
+  "entry": "server.ts",
+  "runtime": "node-ts",
+  "defaultPort": 4000,
+  "supportedDatabases": ["sqlite", "postgres", "mysql", "firebase"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

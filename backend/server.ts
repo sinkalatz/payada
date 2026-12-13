@@ -12,9 +12,28 @@ const backendDir = path.dirname(fileURLToPath(import.meta.url));
 const backendEnvPath = path.join(backendDir, ".env");
 const backendEnvExamplePath = path.join(backendDir, ".env.example");
 const rootEnvPath = path.resolve(backendDir, "..", ".env");
+const DEFAULT_BACKEND_ENV_TEMPLATE = [
+  "ALLOWED_ORIGINS=",
+  "CONFIG_SECRET_KEY=",
+  "DATABASE_URL=",
+  "DB_PROVIDER=",
+  "FIREBASE_PROJECT_ID=",
+  "GOOGLE_CLIENT_ID=",
+  "MYSQL_URL=",
+  "PORT=4000",
+  "RUNTIME_CONFIG_DIR=",
+  "SESSION_SECRET=",
+  "SQLITE_BACKUP_PATH=",
+  "SQLITE_PATH=",
+  "",
+].join("\n");
 try {
-  if (!fs.existsSync(backendEnvPath) && fs.existsSync(backendEnvExamplePath)) {
-    fs.copyFileSync(backendEnvExamplePath, backendEnvPath);
+  if (!fs.existsSync(backendEnvPath)) {
+    if (fs.existsSync(backendEnvExamplePath)) {
+      fs.copyFileSync(backendEnvExamplePath, backendEnvPath);
+    } else {
+      fs.writeFileSync(backendEnvPath, DEFAULT_BACKEND_ENV_TEMPLATE, { encoding: "utf8", mode: 0o600 });
+    }
   }
 } catch {
   // Ignore if filesystem is read-only; defaults and runtime key generation still apply.

@@ -1,0 +1,10 @@
+{
+  "name": "School Fees Manager — Frontend",
+  "description": "Standalone React and Vite frontend for School Fees Manager.",
+  "entry": "index.html",
+  "sourceDir": "src",
+  "publicDir": "public",
+  "outDir": "dist",
+  "themeColor": "#0f766e",
+  "requestFramePermissions": []
+}

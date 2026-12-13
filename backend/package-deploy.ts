@@ -1,11 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import JSZip from "jszip";
 
-const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const distSrc = path.join(rootDir, "dist");
-const backendSrc = path.join(rootDir, "backend");
+const backendSrc = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(backendSrc, "..");
+const distSrc = path.join(rootDir, "frontend", "dist");
 const deployFolder = path.join(rootDir, "school-fees-server");
 const frontendOnlyFolder = path.join(rootDir, "school-fees-frontend");
 const backendOnlyFolder = path.join(rootDir, "school-fees-backend");
@@ -17,10 +16,12 @@ const backendZipOutPath = path.join(deployOutDir, "school-fees-backend.zip");
 const SKIP_BACKEND_NAMES = new Set([
   "node_modules",
   "data",
+  "dist",
   ".env",
   ".runtime-install.enc",
   ".runtime-install.key",
-  "server.mjs",
+  "dev-gateway.ts",
+  "package-deploy.ts",
 ]);
 
 function copyDirClean(src: string, dest: string, skipNames: Set<string> = new Set()) {
@@ -43,8 +44,8 @@ const ecosystemConfig = `module.exports = {
     {
       name: "school-fees-server",
       cwd: ".",
-      script: "./server.js",
-      interpreter: "node",
+      script: "npm",
+      args: "start",
       instances: 1,
       autorestart: true,
       watch: false,
@@ -58,7 +59,7 @@ const ecosystemConfig = `module.exports = {
 };
 `;
 
-const rootServerEntry = `import { execSync } from "node:child_process";
+const rootServerEntry = `import { execSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,12 +78,9 @@ try {
 
 const hasRootMods =
   fs.existsSync(path.join(rootDir, "node_modules", "express")) &&
-  fs.existsSync(path.join(rootDir, "node_modules", "dotenv"));
-const hasBackendMods =
-  fs.existsSync(path.join(rootDir, "backend", "node_modules", "express")) &&
-  fs.existsSync(path.join(rootDir, "backend", "node_modules", "dotenv"));
+  fs.existsSync(path.join(rootDir, "node_modules", "tsx"));
 
-if (!hasRootMods && !hasBackendMods) {
+if (!hasRootMods) {
   console.log("First-time launch: installing server packages automatically...");
   execSync("npm install --omit=dev --no-audit --no-fund", {
     cwd: rootDir,
@@ -90,13 +88,12 @@ if (!hasRootMods && !hasBackendMods) {
   });
 }
 
-if (fs.existsSync(rootEnv)) {
-  const dotenvMod = await import("dotenv");
-  const dotenv = dotenvMod.default || dotenvMod;
-  dotenv.config({ path: rootEnv });
-}
-
-await import("./backend/server.js");
+const tsxCli = path.join(rootDir, "node_modules", "tsx", "dist", "cli.mjs");
+const res = spawnSync(process.execPath, [tsxCli, path.join(rootDir, "backend", "server.ts")], {
+  cwd: rootDir,
+  stdio: "inherit",
+});
+process.exit(res.status ?? 0);
 `;
 
 const startForeverSh = `#!/usr/bin/env bash
@@ -211,8 +208,8 @@ const readmeDeployMd = `# School Fees Server — Separated Frontend + Backend Pa
 
 Folda hii ina pande mbili zilizotenganishwa wazi kabisa:
 - \`frontend/dist/\` — Frontend kamili iliyojengwa (HTML/JS/CSS + \`config.json\`)
-- \`backend/\` — Standalone Node.js Backend API server (\`server.js\`, \`server.ts\`, \`app.ts\`, \`installConfig.ts\`, \`neonDb.ts\`)
-- \`server.js\`, \`package.json\`, \`.env\`, \`.env.example\`, \`ecosystem.config.cjs\`, \`start-forever.sh\` — Vya kuwasha vyote viwili kwa amri moja ukiweka kwenye server moja.
+- \`backend/\` — Standalone Node.js TypeScript Backend API server (\`server.ts\`, \`app.ts\`, \`installConfig.ts\`, \`neonDb.ts\`)
+- \`server.mjs\`, \`package.json\`, \`.env\`, \`.env.example\`, \`ecosystem.config.cjs\`, \`start-forever.sh\` — Vya kuwasha vyote viwili kwa amri moja ukiweka kwenye server moja.
 
 ## Njia 1: Server Moja (Combined)
 \`\`\`bash
@@ -229,7 +226,7 @@ Kisha fungua \`http://localhost:4000\` (au \`http://IP_YA_SERVER:4000\`).
 - Ukisha-run \`backend/\`, itaonyesha Local API Link (mfano \`http://localhost:4000\`) na Server IP Link kwenye terminal. Frontend iko server moja itachukua yenyewe; ikishindwa kukutana, itaomba Backend API Link kabla ya kuendelea.
 `;
 
-function addDirToZip(zip: JSZip, localDir: string, zipPrefix: string) {
+function addDirToZip(zip: any, localDir: string, zipPrefix: string) {
   for (const entry of fs.readdirSync(localDir, { withFileTypes: true })) {
     const fullPath = path.join(localDir, entry.name);
     const zipPath = zipPrefix ? `${zipPrefix}/${entry.name}` : entry.name;
@@ -245,8 +242,12 @@ function addDirToZip(zip: JSZip, localDir: string, zipPrefix: string) {
 
 async function main() {
   if (!fs.existsSync(path.join(distSrc, "index.html"))) {
-    throw new Error("dist/index.html not found. Run 'npm run build' first.");
+    throw new Error("frontend/dist/index.html not found. Run 'npm run build' first.");
   }
+
+  const jszipPkg = "jszip";
+  const jszipMod = await import(jszipPkg);
+  const JSZip = jszipMod.default || jszipMod;
 
   fs.rmSync(deployFolder, { recursive: true, force: true });
   fs.rmSync(frontendOnlyFolder, { recursive: true, force: true });
@@ -256,12 +257,10 @@ async function main() {
   fs.mkdirSync(backendOnlyFolder, { recursive: true });
   fs.mkdirSync(deployOutDir, { recursive: true });
 
-  // 1. Standalone Frontend folder (`school-fees-frontend/` -> complete built `dist/`)
   copyDirClean(distSrc, frontendOnlyFolder);
   fs.writeFileSync(path.join(frontendOnlyFolder, ".htaccess"), apacheHtaccess, "utf8");
   fs.writeFileSync(path.join(frontendOnlyFolder, "README-FRONTEND.md"), frontendReadmeMd, "utf8");
 
-  // 2. Combined server folder (`school-fees-server/frontend/dist/` + `school-fees-server/backend/`)
   copyDirClean(distSrc, path.join(deployFolder, "frontend", "dist"));
   fs.writeFileSync(path.join(deployFolder, "frontend", "dist", ".htaccess"), apacheHtaccess, "utf8");
   fs.writeFileSync(path.join(deployFolder, "frontend", "README-FRONTEND.md"), frontendReadmeMd, "utf8");
@@ -282,8 +281,8 @@ async function main() {
     {
       name: "school-fees-backend",
       cwd: ".",
-      script: "./server.js",
-      interpreter: "node",
+      script: "npm",
+      args: "start",
       instances: 1,
       autorestart: true,
       watch: false,
@@ -369,8 +368,7 @@ Folda hii inajitegemea kwa **100%** — haina faili yoyote ya frontend (\`dist/\
 
 3. **cPanel (Setup Node.js App) / Render / Railway:**
    - Application Root: \`school-fees-backend\` (au \`backend\`)
-   - Startup File: \`server.js\`
-   - Start Command: \`npm start\`
+   - Startup File: \`server.ts\` (Start Command: \`npm start\`)
 
 4. **Kuunganisha na Frontend (\`school-fees-frontend/\`):**
    - Kwenye server moja, frontend itajichukua na kuunganika yenyewe moja kwa moja.
@@ -382,7 +380,6 @@ Folda hii inajitegemea kwa **100%** — haina faili yoyote ya frontend (\`dist/\
   fs.writeFileSync(path.join(deployBackendDir, "start-forever.sh"), standaloneBackendStartSh, { mode: 0o755 });
   fs.writeFileSync(path.join(deployBackendDir, "README-BACKEND.md"), standaloneBackendReadme, "utf8");
 
-  // 3. Copy finalized standalone backend into top-level `school-fees-backend/` too
   copyDirClean(deployBackendDir, backendOnlyFolder);
 
   const backendPkgRaw = fs.readFileSync(path.join(backendSrc, "package.json"), "utf8");
@@ -395,20 +392,19 @@ Folda hii inajitegemea kwa **100%** — haina faili yoyote ya frontend (\`dist/\
     version: backendPkg.version || "1.0.0",
     private: true,
     type: "module",
-    main: "server.js",
+    main: "backend/server.ts",
     engines: {
       node: ">=18",
     },
     scripts: {
-      start: "node server.js",
-      "start:ts": "tsx backend/server.ts",
-      dev: "tsx backend/server.ts",
+      start: "tsx backend/server.ts",
+      dev: "tsx watch backend/server.ts",
     },
     dependencies: backendPkg.dependencies || {},
   };
 
   fs.writeFileSync(path.join(deployFolder, "package.json"), `${JSON.stringify(rootDeployPkg, null, 2)}\n`, "utf8");
-  fs.writeFileSync(path.join(deployFolder, "server.js"), rootServerEntry, "utf8");
+  fs.writeFileSync(path.join(deployFolder, "server.mjs"), rootServerEntry, "utf8");
   fs.writeFileSync(path.join(deployFolder, "ecosystem.config.cjs"), ecosystemConfig, "utf8");
   fs.writeFileSync(path.join(deployFolder, "start-forever.sh"), startForeverSh, { mode: 0o755 });
   fs.writeFileSync(path.join(deployFolder, "README-DEPLOY.md"), readmeDeployMd, "utf8");
@@ -455,4 +451,3 @@ main().catch((err) => {
   console.error("Failed to package deployment bundle:", err);
   process.exit(1);
 });
-

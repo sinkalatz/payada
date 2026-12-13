@@ -575,7 +575,9 @@ export async function ensureNeonSchema(): Promise<boolean> {
   const cfg = loadRuntimeInstallConfig();
   if (cfg.provider === "firebase" || cfg.provider === "none" || !cfg.connectionUrl) return false;
 
-  await getSqliteMirrorDb();
+  if (!global._backupSqliteDb || !global._backupMirrorSchemaReadyPath) {
+    await getSqliteMirrorDb();
+  }
   if (global._primaryFailoverActive) {
     return true;
   }
@@ -1660,6 +1662,95 @@ export async function countCollectionRows(collectionName: string): Promise<numbe
     if (isFailoverWorthyError(err)) {
       activateFailover(err);
       return mirrorCountCollectionRows(collectionName);
+    }
+    throw err;
+  }
+}
+
+export async function getSchoolSummaryCounts(): Promise<
+  Record<string, { students: number; classes: number; payments: number }>
+> {
+  await ensureNeonSchema();
+  const out: Record<string, { students: number; classes: number; payments: number }> = {};
+  const addCount = (schoolId: string, key: "students" | "classes" | "payments", cnt: number) => {
+    const sid = String(schoolId || "").trim();
+    if (!sid || !Number.isFinite(cnt) || cnt <= 0) return;
+    if (!out[sid]) out[sid] = { students: 0, classes: 0, payments: 0 };
+    out[sid][key] = (out[sid][key] || 0) + cnt;
+  };
+
+  const targets: Array<{ col: string; key: "students" | "classes" | "payments"; table: string }> = [
+    { col: "students", key: "students", table: "students" },
+    { col: "classes", key: "classes", table: "classes" },
+    { col: "payments", key: "payments", table: "payments" },
+  ];
+
+  const countOnMirror = async () => {
+    const { db } = await getSqliteMirrorDb();
+    for (const t of targets) {
+      const rows = sqliteQueryAll(
+        db,
+        `SELECT COALESCE(NULLIF(TRIM(school_id), ''), json_extract(data, '$.schoolId'), '') AS sid, COUNT(*) AS cnt FROM ${t.table} GROUP BY sid`,
+      );
+      for (const r of rows) {
+        addCount(String(r.sid || ""), t.key, Number(r.cnt || 0));
+      }
+    }
+    return out;
+  };
+
+  if (!isSqlMode() || global._primaryFailoverActive) {
+    return countOnMirror();
+  }
+
+  const provider = getActiveDbProvider();
+  try {
+    if (provider === "sqlite") {
+      const db = await getSqliteDb();
+      if (!db) throw new Error("SQLite database is not configured.");
+      for (const t of targets) {
+        const rows = sqliteQueryAll(
+          db,
+          `SELECT COALESCE(NULLIF(TRIM(school_id), ''), json_extract(data, '$.schoolId'), '') AS sid, COUNT(*) AS cnt FROM ${t.table} GROUP BY sid`,
+        );
+        for (const r of rows) {
+          addCount(String(r.sid || ""), t.key, Number(r.cnt || 0));
+        }
+      }
+      return out;
+    }
+    if (provider === "mysql") {
+      const pool = getMysqlPool();
+      if (!pool) throw new Error("MySQL database is not configured.");
+      await Promise.all(
+        targets.map(async (t) => {
+          const [rows] = await pool.query(
+            `SELECT COALESCE(NULLIF(TRIM(school_id), ''), JSON_UNQUOTE(JSON_EXTRACT(data, '$.schoolId')), '') AS sid, COUNT(*) AS cnt FROM ${t.table} GROUP BY sid`,
+          );
+          for (const r of rows as Array<{ sid?: unknown; cnt?: unknown }>) {
+            addCount(String(r.sid || ""), t.key, Number(r.cnt || 0));
+          }
+        }),
+      );
+      return out;
+    }
+    const pool = getPgPool();
+    if (!pool) throw new Error("SQL database is not configured.");
+    await Promise.all(
+      targets.map(async (t) => {
+        const res = await pool.query(
+          `SELECT COALESCE(NULLIF(TRIM(school_id), ''), data->>'schoolId', '') AS sid, COUNT(*)::int AS cnt FROM ${t.table} GROUP BY 1`,
+        );
+        for (const r of res.rows as Array<{ sid?: unknown; cnt?: unknown }>) {
+          addCount(String(r.sid || ""), t.key, Number(r.cnt || 0));
+        }
+      }),
+    );
+    return out;
+  } catch (err) {
+    if (isFailoverWorthyError(err)) {
+      activateFailover(err);
+      return countOnMirror();
     }
     throw err;
   }

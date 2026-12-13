@@ -473,6 +473,7 @@ export interface CustomSessionClaims {
   email: string;
   name?: string;
   picture?: string;
+  sid?: string;
   authSource: "google_oauth" | "password";
   iat: number;
   exp: number;

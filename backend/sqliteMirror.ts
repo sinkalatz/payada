@@ -66,6 +66,7 @@ declare global {
   var _backupSqliteDb: SqlJsDatabase | undefined;
   var _backupSqlitePath: string | undefined;
   var _backupMirrorSchemaReadyPath: string | undefined;
+  var _mirrorOutboxKnownEmpty: boolean | undefined;
 }
 
 let mirrorTxQueue: Promise<unknown> = Promise.resolve();
@@ -107,6 +108,7 @@ export function resetSqliteMirrorCache(): void {
   }
   global._backupSqlitePath = undefined;
   global._backupMirrorSchemaReadyPath = undefined;
+  global._mirrorOutboxKnownEmpty = undefined;
 }
 
 export async function getSqliteMirrorDb(): Promise<{ db: SqlJsDatabase; dbPath: string }> {
@@ -145,6 +147,7 @@ export async function getSqliteMirrorDb(): Promise<{ db: SqlJsDatabase; dbPath: 
       persistSqliteDb(global._backupSqliteDb, targetPath);
     }
     global._backupMirrorSchemaReadyPath = targetPath;
+    global._mirrorOutboxKnownEmpty = undefined;
   }
 
   return { db: global._backupSqliteDb, dbPath: targetPath };
@@ -219,6 +222,7 @@ export function deleteCollectionFromSqliteDb(
 }
 
 export function recordOutboxOp(db: SqlJsDatabase, item: MirrorOp): void {
+  global._mirrorOutboxKnownEmpty = false;
   const nowIso = new Date().toISOString();
   if (item.op === "upsert") {
     sqliteRun(
@@ -470,12 +474,21 @@ export async function getMirrorOutboxItems(limit = 1000): Promise<SyncOutboxItem
 }
 
 export async function getMirrorOutboxForCollection(collectionName: string): Promise<SyncOutboxItem[]> {
+  if (global._mirrorOutboxKnownEmpty === true) {
+    return [];
+  }
   const { db } = await getSqliteMirrorDb();
   const rows = sqliteQueryAll(
     db,
     `SELECT seq, collection_name, doc_id, op, payload_json, preserve_ids_json, created_at FROM _sync_outbox WHERE collection_name = ? ORDER BY seq ASC`,
     [collectionName],
   );
+  if (rows.length === 0) {
+    const cntRows = sqliteQueryAll(db, `SELECT 1 AS has_row FROM _sync_outbox LIMIT 1`);
+    global._mirrorOutboxKnownEmpty = cntRows.length === 0;
+  } else {
+    global._mirrorOutboxKnownEmpty = false;
+  }
   return rows.map((r) => ({
     seq: Number(r.seq),
     collectionName: String(r.collection_name),
@@ -488,9 +501,14 @@ export async function getMirrorOutboxForCollection(collectionName: string): Prom
 }
 
 export async function getMirrorOutboxCount(): Promise<number> {
+  if (global._mirrorOutboxKnownEmpty === true) {
+    return 0;
+  }
   const { db } = await getSqliteMirrorDb();
   const rows = sqliteQueryAll(db, `SELECT COUNT(*) AS cnt FROM _sync_outbox`);
-  return Number(rows[0]?.cnt || 0);
+  const cnt = Number(rows[0]?.cnt || 0);
+  global._mirrorOutboxKnownEmpty = cnt === 0;
+  return cnt;
 }
 
 export async function deleteMirrorOutboxSeqs(seqs: number[]): Promise<void> {
@@ -498,12 +516,15 @@ export async function deleteMirrorOutboxSeqs(seqs: number[]): Promise<void> {
   await runInMirrorTransaction((db) => {
     const placeholders = seqs.map(() => "?").join(", ");
     sqliteRun(db, `DELETE FROM _sync_outbox WHERE seq IN (${placeholders})`, seqs);
+    const rem = sqliteQueryAll(db, `SELECT 1 AS has_row FROM _sync_outbox LIMIT 1`);
+    global._mirrorOutboxKnownEmpty = rem.length === 0;
   });
 }
 
 export async function clearMirrorOutbox(): Promise<void> {
   await runInMirrorTransaction((db) => {
     sqliteRun(db, `DELETE FROM _sync_outbox`);
+    global._mirrorOutboxKnownEmpty = true;
   });
 }
 

@@ -235,16 +235,69 @@ let statusCache = null;
 let statusPromise = null;
 let installInfoCache = null;
 
-// In-memory custom session (never stored in localStorage/sessionStorage).
+const SESSION_ID_STORAGE_KEY = "sfm_session_id";
+const DB_CACHE_TTL_MS = 12000;
+const docSnapCache = new Map();
+const querySnapCache = new Map();
+const inflightDbRequests = new Map();
+
+// In-memory custom session hydrated via HttpOnly cookie (/api/auth/session) on page reload.
 let customSession = null;
+let sessionRestorePromise = null;
 const customAuthListeners = new Set();
+
+function saveSessionIdLocally(sid) {
+  if (typeof window === "undefined") return;
+  try {
+    if (sid) {
+      window.sessionStorage?.setItem(SESSION_ID_STORAGE_KEY, String(sid));
+      window.localStorage?.setItem("schoolFeesActiveSessionId", String(sid));
+    } else {
+      window.sessionStorage?.removeItem(SESSION_ID_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getActiveSessionId() {
+  if (customSession?.sessionId) return customSession.sessionId;
+  if (typeof window !== "undefined") {
+    try {
+      return (
+        window.sessionStorage?.getItem(SESSION_ID_STORAGE_KEY) ||
+        window.localStorage?.getItem("schoolFeesActiveSessionId") ||
+        ""
+      );
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+export function clearDbClientCaches(collectionName = "") {
+  if (!collectionName) {
+    docSnapCache.clear();
+    querySnapCache.clear();
+    return;
+  }
+  const docPrefix = `doc:${collectionName}/`;
+  for (const key of docSnapCache.keys()) {
+    if (key.startsWith(docPrefix)) docSnapCache.delete(key);
+  }
+  const queryPrefix = `query:${collectionName}:`;
+  for (const key of querySnapCache.keys()) {
+    if (key.startsWith(queryPrefix)) querySnapCache.delete(key);
+  }
+}
 
 export function getActiveAuthUser() {
   return customSession?.user || auth?.currentUser || null;
 }
 
 export function isUsingCustomSession() {
-  return Boolean(customSession?.token);
+  return Boolean(customSession?.token || customSession?.user?.isCustomSession);
 }
 
 function notifyUnifiedAuthListeners() {
@@ -258,9 +311,17 @@ function notifyUnifiedAuthListeners() {
 }
 
 export function setCustomAuthSession(session) {
+  clearDbClientCaches();
+  const resolvedSid = String(session?.sessionId || session?.sid || getActiveSessionId() || "").trim();
+  if (session?.sessionId || session?.sid) {
+    saveSessionIdLocally(resolvedSid);
+  } else if (!session) {
+    saveSessionIdLocally("");
+  }
   customSession = session
     ? {
-        token: session.token,
+        token: session.token || "",
+        sessionId: resolvedSid,
         user: {
           uid: session.user.uid,
           email: session.user.email || "",
@@ -274,13 +335,81 @@ export function setCustomAuthSession(session) {
   notifyUnifiedAuthListeners();
 }
 
+export async function restoreSessionFromServer({ force = false } = {}) {
+  if (!force && customSession?.user) {
+    return customSession.user;
+  }
+  if (!force && sessionRestorePromise) {
+    return sessionRestorePromise;
+  }
+  sessionRestorePromise = (async () => {
+    try {
+      await loadRuntimeBackendConfig(false);
+      await getInstallStatus(false).catch(() => null);
+      const res = await fetchWithTimeout(
+        resolveApiUrl("/api/auth/session"),
+        {
+          method: "GET",
+          credentials: "include",
+          cache: "no-store",
+          headers: { "X-Requested-With": "fetch" },
+        },
+        12000,
+      );
+      if (!res.ok) return null;
+      const json = await res.json().catch(() => null);
+      if (!json || !json.authenticated || !json.user?.uid) {
+        if (json?.sessionRevoked) {
+          saveSessionIdLocally("");
+          customSession = null;
+        }
+        return null;
+      }
+      const sid = String(json.sessionId || getActiveSessionId() || "").trim();
+      if (sid) saveSessionIdLocally(sid);
+      customSession = {
+        token: json.token || "",
+        sessionId: sid,
+        user: {
+          uid: json.user.uid,
+          email: json.user.email || "",
+          displayName: json.user.displayName || json.user.email?.split("@")[0] || "User",
+          photoURL: json.user.photoURL || "",
+          providerData: json.user.providerData || [{ providerId: "password" }],
+          isCustomSession: true,
+        },
+      };
+      if (json.profile && typeof json.profile === "object") {
+        const docId = String(json.profile.docId || json.profile.uid || json.user.uid);
+        docSnapCache.set(`doc:users/${docId}`, {
+          snap: makeDocSnapshot(docId, json.profile, true),
+          at: Date.now(),
+        });
+      }
+      notifyUnifiedAuthListeners();
+      return customSession.user;
+    } catch {
+      return null;
+    } finally {
+      sessionRestorePromise = null;
+    }
+  })();
+  return sessionRestorePromise;
+}
+
 export function onUnifiedAuthStateChanged(callback) {
   let latestFbUser = auth?.currentUser || null;
   let unsubFb = null;
+  let sessionBootResolved = Boolean(customSession?.user);
+  let fbBootResolved = !auth || Boolean(auth?.currentUser);
 
   const emit = () => {
     const firebasePrimary = installInfoCache?.provider === "firebase";
-    callback(customSession?.user || (firebasePrimary ? latestFbUser : null) || null);
+    const resolvedUser = customSession?.user || (firebasePrimary ? latestFbUser : null) || null;
+    if (!resolvedUser && (!sessionBootResolved || (firebasePrimary && !fbBootResolved))) {
+      return;
+    }
+    callback(resolvedUser);
   };
 
   const bindFirebaseAuth = () => {
@@ -292,12 +421,14 @@ export function onUnifiedAuthStateChanged(callback) {
       latestFbUser = auth.currentUser || null;
       unsubFb = fbOnAuthStateChanged(auth, (fbUser) => {
         latestFbUser = fbUser;
+        fbBootResolved = true;
         if (!customSession) {
           emit();
         }
       });
     } else {
       latestFbUser = null;
+      fbBootResolved = true;
       if (!customSession) {
         emit();
       }
@@ -308,6 +439,17 @@ export function onUnifiedAuthStateChanged(callback) {
   const unsubConfig = onFirebaseConfigChanged(bindFirebaseAuth);
   bindFirebaseAuth();
 
+  if (!sessionBootResolved) {
+    restoreSessionFromServer()
+      .catch(() => null)
+      .finally(() => {
+        sessionBootResolved = true;
+        emit();
+      });
+  } else {
+    emit();
+  }
+
   return () => {
     customAuthListeners.delete(emit);
     unsubConfig();
@@ -316,14 +458,33 @@ export function onUnifiedAuthStateChanged(callback) {
 }
 
 export async function unifiedSignOut() {
+  const prevToken = customSession?.token || "";
   const hadCustom = Boolean(customSession);
   customSession = null;
+  saveSessionIdLocally("");
+  clearDbClientCaches();
   if (sseAbort) {
     try {
       sseAbort.abort();
     } catch {
       // ignore
     }
+  }
+  try {
+    await fetchWithTimeout(
+      resolveApiUrl("/api/auth/logout"),
+      {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "X-Requested-With": "fetch",
+          ...(prevToken ? { Authorization: `Bearer ${prevToken}` } : {}),
+        },
+      },
+      8000,
+    );
+  } catch {
+    // ignore network errors during sign-out cleanup
   }
   if (typeof window !== "undefined" && window.google?.accounts?.id) {
     try {
@@ -551,12 +712,19 @@ async function parseJsonApiResponse(res) {
   }
 
   if (!res.ok) {
+    if (res.status === 401 && body.sessionRevoked) {
+      customSession = null;
+      saveSessionIdLocally("");
+      clearDbClientCaches();
+      notifyUnifiedAuthListeners();
+    }
     const fallbackMsg =
       res.status === 404
         ? "Backend API endpoint was not found (404). Ensure the standalone backend/ server is up to date and running."
         : `Request failed (${res.status})`;
     const err = new Error(body.error || fallbackMsg);
     err.status = res.status;
+    err.sessionRevoked = Boolean(body.sessionRevoked);
     throw err;
   }
 
@@ -572,7 +740,7 @@ export async function testBackendConnection(rawUrl = "", { persist = true } = {}
   try {
     healthRes = await fetchWithTimeout(
       `${base}/api/health`,
-      { cache: "no-store" },
+      { cache: "no-store", credentials: "include" },
       12000,
       { markUnreachableOnTimeout: true },
     );
@@ -586,7 +754,7 @@ export async function testBackendConnection(rawUrl = "", { persist = true } = {}
   const healthType = String(healthRes.headers.get("content-type") || "").toLowerCase();
   if (!healthRes.ok || !healthType.includes("application/json")) {
     throw new Error(
-      `${targetLabel}/api/health returned HTTP ${healthRes.status} (${healthType || "non-JSON"}) instead of the backend API. Start backend/server.js (cd backend && npm start) or check the URL.`,
+      `${targetLabel}/api/health returned HTTP ${healthRes.status} (${healthType || "non-JSON"}) instead of the backend API. Start backend/server.ts (cd backend && npm start) or check the URL.`,
     );
   }
   const healthJson = await healthRes.json().catch(() => null);
@@ -596,7 +764,7 @@ export async function testBackendConnection(rawUrl = "", { persist = true } = {}
 
   const statusRes = await fetchWithTimeout(
     `${base}/api/install/status`,
-    { cache: "no-store" },
+    { cache: "no-store", credentials: "include" },
     12000,
     { markUnreachableOnTimeout: true },
   );
@@ -685,7 +853,7 @@ async function fetchInstallStatusFrom(baseUrl = "", timeoutMs = 5000) {
   try {
     const res = await fetchWithTimeout(
       `${baseUrl}/api/install/status`,
-      { cache: "no-store" },
+      { cache: "no-store", credentials: "include" },
       timeoutMs,
       { markUnreachableOnTimeout: true },
     );
@@ -818,7 +986,8 @@ export function clearInstallCaches() {
 export async function getNeonStatus(forceRefresh = false) {
   if (!forceRefresh && statusCache) return statusCache;
   if (!forceRefresh && statusPromise) return statusPromise;
-  statusPromise = loadRuntimeBackendConfig().then(() => fetch(resolveApiUrl("/api/db/status")))
+  statusPromise = loadRuntimeBackendConfig()
+    .then(() => fetch(resolveApiUrl("/api/db/status"), { credentials: "include" }))
     .then(async (res) => {
       const json = await res.json().catch(() => ({}));
       statusCache = {
@@ -870,22 +1039,30 @@ async function getIdToken() {
     return customSession.token;
   }
   const user = auth?.currentUser;
-  if (!user) {
-    throw new Error("Authentication required.");
+  if (user) {
+    return user.getIdToken();
   }
-  return user.getIdToken();
+  if (customSession?.user) {
+    return "";
+  }
+  throw new Error("Authentication required.");
 }
 
 export async function fetchWithAuth(url, options = {}, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
-  const token = await getIdToken();
+  const token = await getIdToken().catch(() => "");
+  const headers = {
+    "X-Requested-With": "fetch",
+    ...(options.headers || {}),
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   return fetchWithTimeout(
     resolveApiUrl(url),
     {
       ...options,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(options.headers || {}),
-      },
+      credentials: "include",
+      headers,
     },
     timeoutMs,
   );
@@ -907,7 +1084,10 @@ async function apiFetch(url, options = {}, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
 }
 
 async function publicApiPost(url, payload, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
-  const headers = { "Content-Type": "application/json" };
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Requested-With": "fetch",
+  };
   if (customSession?.token) {
     headers.Authorization = `Bearer ${customSession.token}`;
   } else if (auth?.currentUser) {
@@ -921,6 +1101,7 @@ async function publicApiPost(url, payload, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
     resolveApiUrl(url),
     {
       method: "POST",
+      credentials: "include",
       headers,
       body: JSON.stringify(payload || {}),
     },
@@ -946,6 +1127,7 @@ export async function completeSystemInstall(payload) {
   if (res.sessionToken && res.uid && !res.keptExistingSuperAdmin) {
     setCustomAuthSession({
       token: res.sessionToken,
+      sessionId: res.sessionId || "",
       user: {
         uid: res.uid,
         email: res.email || payload.superAdmin?.email || "",
@@ -963,7 +1145,7 @@ export async function completeSystemInstall(payload) {
 export async function loginWithGoogleCredential(credential) {
   const res = await publicApiPost("/api/auth/google-session", { credential });
   if (res.token && res.user) {
-    setCustomAuthSession({ token: res.token, user: res.user });
+    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user });
   }
   return res;
 }
@@ -971,7 +1153,7 @@ export async function loginWithGoogleCredential(credential) {
 export async function loginWithSqlPassword({ email, password }) {
   const res = await publicApiPost("/api/auth/password-login", { email, password });
   if (res.token && res.user) {
-    setCustomAuthSession({ token: res.token, user: res.user });
+    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user });
   }
   return res;
 }
@@ -979,7 +1161,7 @@ export async function loginWithSqlPassword({ email, password }) {
 export async function loginWithFirebaseIdToken({ idToken, password = "" }) {
   const res = await publicApiPost("/api/auth/firebase-password-login", { idToken, password });
   if (res.token && res.user) {
-    setCustomAuthSession({ token: res.token, user: res.user });
+    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user });
   }
   return res;
 }
@@ -987,7 +1169,7 @@ export async function loginWithFirebaseIdToken({ idToken, password = "" }) {
 export async function registerWithSqlPassword({ name, username, email, password }) {
   const res = await publicApiPost("/api/auth/password-register", { name, username, email, password });
   if (res.token && res.user) {
-    setCustomAuthSession({ token: res.token, user: res.user });
+    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user });
   }
   return res;
 }
@@ -1091,7 +1273,10 @@ export function subscribeSyncProgress(cb) {
   };
 }
 
-function notifyCollectionSubscribers(collectionName) {
+function notifyCollectionSubscribers(collectionName, { invalidate = true } = {}) {
+  if (invalidate) {
+    clearDbClientCaches(collectionName);
+  }
   const listeners = collectionSubscribers.get(collectionName);
   if (!listeners || !listeners.size) return;
   for (const fn of listeners) {
@@ -1111,9 +1296,11 @@ async function startSseStream() {
   sseAbort = new AbortController();
 
   try {
-    const token = await getIdToken();
+    const token = await getIdToken().catch(() => "");
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
     const res = await fetch(resolveApiUrl("/api/db/events"), {
-      headers: { Authorization: `Bearer ${token}` },
+      credentials: "include",
+      headers,
       signal: sseAbort.signal,
     });
     if (!res.ok || !res.body) {
@@ -1135,7 +1322,7 @@ async function startSseStream() {
         try {
           const event = JSON.parse(raw);
           if (event.type === "changed" && Array.isArray(event.collections)) {
-            event.collections.forEach((colName) => notifyCollectionSubscribers(colName));
+            event.collections.forEach((colName) => notifyCollectionSubscribers(colName, { invalidate: true }));
           } else if (event.type === "sync_progress") {
             if (event.kind === "bg") {
               continue;
@@ -1422,44 +1609,86 @@ async function flushFirebaseMirrorOutbox() {
   }
 }
 
+function makeDocCacheKey(docRef) {
+  return `doc:${docRef.collectionName}/${docRef.id}`;
+}
+
+function makeQueryCacheKey(queryRef) {
+  const filters = (queryRef.filters || []).map((f) => [f.field, f.op, toNeonPayload(f.value)]);
+  const sorts = (queryRef.sorts || []).map((s) => [s.field, s.direction]);
+  return `query:${queryRef.collectionName}:${JSON.stringify(filters)}:${JSON.stringify(sorts)}`;
+}
+
+async function dedupeCachedRead(cacheMap, key, loader) {
+  const cached = cacheMap.get(key);
+  if (cached && Date.now() - cached.at < DB_CACHE_TTL_MS) {
+    return cached.snap;
+  }
+  const existing = inflightDbRequests.get(key);
+  if (existing) {
+    return existing;
+  }
+  const reqPromise = Promise.resolve()
+    .then(loader)
+    .then((snap) => {
+      cacheMap.set(key, { snap, at: Date.now() });
+      return snap;
+    })
+    .finally(() => {
+      inflightDbRequests.delete(key);
+    });
+  inflightDbRequests.set(key, reqPromise);
+  return reqPromise;
+}
+
 async function mirrorGetDoc(docRef) {
-  const res = await apiFetch("/api/db/doc", {
-    method: "POST",
-    headers: { "X-Db-Failover": "1" },
-    body: JSON.stringify({ collection: docRef.collectionName, id: docRef.id }),
+  const key = makeDocCacheKey(docRef);
+  return dedupeCachedRead(docSnapCache, key, async () => {
+    const res = await apiFetch("/api/db/doc", {
+      method: "POST",
+      headers: { "X-Db-Failover": "1" },
+      body: JSON.stringify({ collection: docRef.collectionName, id: docRef.id }),
+    });
+    return makeDocSnapshot(res.id || docRef.id, res.data, Boolean(res.exists));
   });
-  return makeDocSnapshot(res.id || docRef.id, res.data, Boolean(res.exists));
 }
 
 async function mirrorGetDocs(queryRef) {
-  const serializedFilters = (queryRef.filters || []).map((f) => ({
-    field: f.field,
-    op: f.op,
-    value: toNeonPayload(f.value),
-  }));
-  const res = await apiFetch("/api/db/query", {
-    method: "POST",
-    headers: { "X-Db-Failover": "1" },
-    body: JSON.stringify({
-      collection: queryRef.collectionName,
-      filters: serializedFilters,
-    }),
-  });
-  const snap = makeQuerySnapshot(res.docs || []);
-  if (Array.isArray(queryRef.sorts) && queryRef.sorts.length > 0) {
-    snap.docs.sort((aDoc, bDoc) => {
-      const aData = aDoc.data() || {};
-      const bData = bDoc.data() || {};
-      for (const s of queryRef.sorts) {
-        const av = s.field === "__name__" || s.field === "id" ? aDoc.id : aData[s.field];
-        const bv = s.field === "__name__" || s.field === "id" ? bDoc.id : bData[s.field];
-        const cmp = compareSortValues(av, bv);
-        if (cmp !== 0) return String(s.direction).toLowerCase() === "desc" ? -cmp : cmp;
-      }
-      return 0;
+  const key = makeQueryCacheKey(queryRef);
+  return dedupeCachedRead(querySnapCache, key, async () => {
+    const serializedFilters = (queryRef.filters || []).map((f) => ({
+      field: f.field,
+      op: f.op,
+      value: toNeonPayload(f.value),
+    }));
+    const res = await apiFetch("/api/db/query", {
+      method: "POST",
+      headers: { "X-Db-Failover": "1" },
+      body: JSON.stringify({
+        collection: queryRef.collectionName,
+        filters: serializedFilters,
+      }),
     });
-  }
-  return snap;
+    const snap = makeQuerySnapshot(res.docs || []);
+    if (Array.isArray(queryRef.sorts) && queryRef.sorts.length > 0) {
+      snap.docs.sort((aDoc, bDoc) => {
+        const aData = aDoc.data() || {};
+        const bData = bDoc.data() || {};
+        for (const s of queryRef.sorts) {
+          const av = s.field === "__name__" || s.field === "id" ? aDoc.id : aData[s.field];
+          const bv = s.field === "__name__" || s.field === "id" ? bDoc.id : bData[s.field];
+          const cmp = compareSortValues(av, bv);
+          if (cmp !== 0) return String(s.direction).toLowerCase() === "desc" ? -cmp : cmp;
+        }
+        return 0;
+      });
+    }
+    return snap;
+  });
+}
+
+export async function fetchSchoolSummary() {
+  return apiFetch("/api/db/school-summary", { method: "GET" });
 }
 
 export async function getDoc(docRef) {
@@ -1479,15 +1708,18 @@ export async function getDoc(docRef) {
     }
   }
   if (docRef.collectionName === "systemSettings" && docRef.id === "bootstrap" && !getActiveAuthUser()) {
-    const res = await fetch(resolveApiUrl("/api/db/bootstrap-status"));
+    const res = await fetch(resolveApiUrl("/api/db/bootstrap-status"), { credentials: "include" });
     const json = await res.json().catch(() => ({ installed: true }));
     return makeDocSnapshot("bootstrap", json.installed ? { installed: true } : null, Boolean(json.installed));
   }
-  const res = await apiFetch("/api/db/doc", {
-    method: "POST",
-    body: JSON.stringify({ collection: docRef.collectionName, id: docRef.id }),
+  const key = makeDocCacheKey(docRef);
+  return dedupeCachedRead(docSnapCache, key, async () => {
+    const res = await apiFetch("/api/db/doc", {
+      method: "POST",
+      body: JSON.stringify({ collection: docRef.collectionName, id: docRef.id }),
+    });
+    return makeDocSnapshot(res.id || docRef.id, res.data, Boolean(res.exists));
   });
-  return makeDocSnapshot(res.id || docRef.id, res.data, Boolean(res.exists));
 }
 
 function compareSortValues(a, b) {
@@ -2589,10 +2821,13 @@ export async function triggerDatabaseSync({ onProgress } = {}) {
 }
 
 export async function downloadSqliteBackupFile() {
-  const token = await getIdToken();
+  const token = await getIdToken().catch(() => "");
+  const headers = { "X-Requested-With": "fetch" };
+  if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(resolveApiUrl("/api/admin/download-sqlite-backup"), {
     method: "GET",
-    headers: { Authorization: `Bearer ${token}` },
+    credentials: "include",
+    headers,
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
