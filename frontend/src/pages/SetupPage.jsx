@@ -16,6 +16,7 @@ import {
   schoolRoutesForYear,
   nextRouteNumberMeta,
   feeRequiresRoute,
+  feeIsOptional,
   copySchoolSetupBetweenYears,
   sameClassByIdOrName,
   isActiveStudent,
@@ -197,6 +198,8 @@ export function SetupTransferModal({
           classIndex: targetClass?.classIndex ?? feeType.classIndex ?? "",
           feeNameId: targetFeeNameId,
           name: targetFeeName?.name || feeType.name || "",
+          assignRoutes: Boolean(targetFeeName?.assignRoutes ?? feeType.assignRoutes),
+          isOptional: Boolean(targetFeeName?.isOptional ?? feeType.isOptional),
           amount: Number(targetFeeName?.amount ?? feeType.amount ?? 0),
           bankAccountId: targetBankAccount?.id || "",
           bankAccountName: targetBankAccount?.accountName || feeType.bankAccountName || "",
@@ -543,7 +546,7 @@ export function SetupRoutesModal({ schoolId, year, profile, currentSchool, stude
 }
 
 export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, bankAccounts, onClose }) {
-  const [feeName, setFeeName] = useState({ name: "", amount: "", periodCount: 1, periods: defaultFeePaymentPeriods(1), assignRoutes: false });
+  const [feeName, setFeeName] = useState({ name: "", amount: "", periodCount: 1, periods: defaultFeePaymentPeriods(1), assignRoutes: false, isOptional: false });
   const [editingFeeName, setEditingFeeName] = useState(null);
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
@@ -713,6 +716,7 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
         name: cleanFeeName,
         amount: feeNameAmount,
         assignRoutes: Boolean(feeName.assignRoutes),
+        isOptional: Boolean(feeName.isOptional),
         periodCount: Number(feeName.periodCount || paymentPeriods.length),
         paymentPeriods,
         schoolId,
@@ -725,9 +729,15 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
         schoolId,
         entity: "feeNames",
         entityId: docRef.id,
-        details: { name: cleanFeeName, amount: feeNameAmount, assignRoutes: Boolean(feeName.assignRoutes), year: Number(year) },
+        details: {
+          name: cleanFeeName,
+          amount: feeNameAmount,
+          assignRoutes: Boolean(feeName.assignRoutes),
+          isOptional: Boolean(feeName.isOptional),
+          year: Number(year),
+        },
       });
-      setFeeName({ name: "", amount: "", periodCount: 1, periods: defaultFeePaymentPeriods(1), assignRoutes: false });
+      setFeeName({ name: "", amount: "", periodCount: 1, periods: defaultFeePaymentPeriods(1), assignRoutes: false, isOptional: false });
       setError("");
     } finally {
       setSaving(false);
@@ -769,6 +779,7 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
         name: cleanFeeName,
         amount: feeNameAmount,
         assignRoutes: Boolean(editingFeeName.assignRoutes),
+        isOptional: Boolean(editingFeeName.isOptional),
         periodCount: Number(editingFeeName.periodCount || paymentPeriods.length),
         paymentPeriods,
         updatedAt: serverTimestamp(),
@@ -778,6 +789,7 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
           name: cleanFeeName,
           amount: feeNameAmount,
           assignRoutes: Boolean(editingFeeName.assignRoutes),
+          isOptional: Boolean(editingFeeName.isOptional),
           updatedAt: serverTimestamp(),
         });
       });
@@ -794,7 +806,7 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
         schoolId,
         entity: "feeNames",
         entityId: editingFeeName.id,
-        details: { name: cleanFeeName, amount: feeNameAmount, year: Number(year) },
+        details: { name: cleanFeeName, amount: feeNameAmount, isOptional: Boolean(editingFeeName.isOptional), year: Number(year) },
       });
       setEditingFeeName(null);
       setError("");
@@ -815,6 +827,8 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
       setEditingFeeName({
         ...feeNameItem,
         amount: String(feeNameItem.amount || ""),
+        assignRoutes: Boolean(feeNameItem.assignRoutes),
+        isOptional: Boolean(feeNameItem.isOptional),
         periodCount: feeNameItem.periodCount || feeNameItem.paymentPeriods?.length || 1,
         periods: feeNamePeriodsForEdit(feeNameItem),
       });
@@ -853,7 +867,16 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
         <div className="form-grid">
           <label>Fee name<input required placeholder="Fee name" value={feeName.name} onChange={(e) => setFeeName({ ...feeName, name: e.target.value })} /></label>
           <label>Amount<input required type="number" min="0" placeholder="Amount" value={feeName.amount} onChange={(e) => setFeeName({ ...feeName, amount: e.target.value })} /></label>
-          <label className="full-span">Payment terms
+          <label>Fee requirement
+            <select
+              value={feeName.isOptional ? "optional" : "mandatory"}
+              onChange={(event) => setFeeName({ ...feeName, isOptional: event.target.value === "optional" })}
+            >
+              <option value="mandatory">Mandatory (Required for every student in class)</option>
+              <option value="optional">Optional (Assigned to selected students only)</option>
+            </select>
+          </label>
+          <label>Payment terms
             <select value={feeName.periodCount} onChange={(event) => changeFeePeriodCount(event.target.value)}>
               <option value="1">One term</option>
               <option value="2">Two terms</option>
@@ -869,6 +892,11 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
             />
             <span>Assign routes to this fee (students with this fee must select a route)</span>
           </label>
+          {feeName.isOptional && (
+            <p className="row-note full-span" style={{ margin: 0 }}>
+              Optional fee: Assigned only to chosen students in a class. If a student pays all mandatory fees and leaves this fee at 0 paid, it will be automatically removed from that student.
+            </p>
+          )}
         </div>
         <div className="payment-period-grid">
           {feeName.periods.map((period, periodIndex) => {
@@ -933,6 +961,15 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
                       <input required value={editingFeeName.name} onChange={(e) => setEditingFeeName({ ...editingFeeName, name: e.target.value })} />
                       <input required type="number" min="0" value={editingFeeName.amount} onChange={(e) => setEditingFeeName({ ...editingFeeName, amount: e.target.value })} />
                       <div className="fee-edit-periods full-span">
+                        <label>Fee requirement
+                          <select
+                            value={editingFeeName.isOptional ? "optional" : "mandatory"}
+                            onChange={(event) => setEditingFeeName({ ...editingFeeName, isOptional: event.target.value === "optional" })}
+                          >
+                            <option value="mandatory">Mandatory (Required for every student in class)</option>
+                            <option value="optional">Optional (Assigned to selected students only)</option>
+                          </select>
+                        </label>
                         <label>Payment terms
                           <select value={editingFeeName.periodCount || editingFeeName.periods?.length || 1} onChange={(event) => changeEditingFeePeriodCount(event.target.value)}>
                             <option value="1">One term</option>
@@ -993,7 +1030,12 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
                     </>
                   ) : (
                       <>
-                        <span>{item.name}{item.assignRoutes ? " (Routes)" : ""}</span>
+                        <span>
+                          {item.name}{item.assignRoutes ? " (Routes)" : ""}{" "}
+                          <span className={`fee-req-badge ${item.isOptional ? "optional" : "mandatory"}`}>
+                            {item.isOptional ? "Optional" : "Mandatory"}
+                          </span>
+                        </span>
                         <strong>{money.format(item.amount || 0)}</strong>
                       </>
                     )}
@@ -1020,6 +1062,7 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
                             ...item,
                             amount: String(item.amount || ""),
                             assignRoutes: Boolean(item.assignRoutes),
+                            isOptional: Boolean(item.isOptional),
                             periodCount: item.periodCount || item.paymentPeriods?.length || 1,
                             periods: feeNamePeriodsForEdit(item),
                           });
@@ -1125,6 +1168,7 @@ export function SetupClassModal({
             feeNameId: selectedFee.id,
             name: selectedFee.name || "",
             assignRoutes: Boolean(selectedFee.assignRoutes),
+            isOptional: Boolean(selectedFee.isOptional),
             classId: classRef.id,
             className: cleanClassName,
             classCode,
@@ -1202,6 +1246,7 @@ export function SetupClassModal({
           feeNameId: selectedFee.id,
           name: selectedFee.name || "",
           assignRoutes: Boolean(selectedFee.assignRoutes),
+          isOptional: Boolean(selectedFee.isOptional),
           classId: editingClass.id,
           className: cleanClassName,
           classCode: editingClass.classCode || classDisplayId(editingClass),
@@ -1277,7 +1322,12 @@ export function SetupClassModal({
           {feeNames.length === 0 ? <p className="empty-inline">Add fee names first.</p> : feeNames.map((item) => (
             <label className="checkbox-line" key={item.id}>
               <input type="checkbox" checked={klass.feeNameIds.includes(item.id)} onChange={() => toggleClassFeeName(item.id)} />
-              <span>{item.name} - {money.format(item.amount || 0)}</span>
+              <span>
+                {item.name} - {money.format(item.amount || 0)}{" "}
+                <span className={`fee-req-badge ${item.isOptional ? "optional" : "mandatory"}`}>
+                  {item.isOptional ? "Optional" : "Mandatory"}
+                </span>
+              </span>
             </label>
           ))}
         </div>
@@ -1334,7 +1384,12 @@ export function SetupClassModal({
                       {feeNames.length === 0 ? <p className="empty-inline">Add fee names first.</p> : feeNames.map((feeNameItem) => (
                         <label className="checkbox-line" key={feeNameItem.id}>
                           <input type="checkbox" checked={editingClass.feeNameIds.includes(feeNameItem.id)} onChange={() => toggleEditingClassFeeName(feeNameItem.id)} />
-                          <span>{feeNameItem.name} - {money.format(feeNameItem.amount || 0)}</span>
+                          <span>
+                            {feeNameItem.name} - {money.format(feeNameItem.amount || 0)}{" "}
+                            <span className={`fee-req-badge ${feeNameItem.isOptional ? "optional" : "mandatory"}`}>
+                              {feeNameItem.isOptional ? "Optional" : "Mandatory"}
+                            </span>
+                          </span>
                         </label>
                       ))}
                     </div>
@@ -1742,6 +1797,7 @@ export function Setup({ schoolId, year, profile, isSuper, availableYears = [], s
       feeNameId: editingFeeType.feeNameId,
       name: selectedFeeName?.name || "",
       assignRoutes: Boolean(selectedFeeName?.assignRoutes),
+      isOptional: Boolean(selectedFeeName?.isOptional ?? editingFeeType.isOptional),
       classId: editingFeeType.classId,
       className: targetClass?.name || "",
       classCode: targetClass?.classCode || "",
@@ -1889,6 +1945,7 @@ export function Setup({ schoolId, year, profile, isSuper, availableYears = [], s
               ? accountLabel(account)
               : `${item.bankName || ""} ${item.bankAccountName || ""} ${item.bankAccountNo || ""}`.trim() || "-";
             const hasRoute = feeRequiresRoute(item, feeNameById);
+            const isOptionalFee = feeIsOptional(item, feeNameById);
             return [
               isEditing ? (
                 <select required value={editingFeeType.feeNameId} onChange={(e) => {
@@ -1903,7 +1960,10 @@ export function Setup({ schoolId, year, profile, isSuper, availableYears = [], s
                 </select>
               ) : (
                 <span>
-                  {item.name}
+                  {item.name}{" "}
+                  <span className={`fee-req-badge ${isOptionalFee ? "optional" : "mandatory"}`}>
+                    {isOptionalFee ? "Optional" : "Mandatory"}
+                  </span>
                   {hasRoute && <> <span className="route-badge">Route assigned</span></>}
                 </span>
               ),

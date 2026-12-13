@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, CheckCircle2, Download, Search, UsersRound } from "lucide-react";
 import { Timestamp, collection, db, doc, getDoc, query, serverTimestamp, updateDoc, writeBatch } from "../services/dbClient";
 import { Loader, Modal, Panel, DataTable } from "../components/UiPrimitives";
@@ -29,6 +29,8 @@ import {
   isActiveStudent,
   buildSchoolFeeIndexes,
   getStudentFeeTypesIndexed,
+  buildStudentOptionalAutoRemovalPatch,
+  syncAutoRemovedOptionalFeesForStudents,
   buildPaymentBreakdown,
   feePeriodTarget,
   termName,
@@ -486,6 +488,33 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
     }
   }, [feeNameFilter, selectedFeeName?.paymentPeriods]);
 
+  const syncedOptionalRemovalRef = useRef(new Set());
+
+  useEffect(() => {
+    if (reportsFetching || !schoolId || !students.length) return;
+    const pendingStudents = [];
+    const newKeys = [];
+    for (const student of students) {
+      const patchItem = buildStudentOptionalAutoRemovalPatch(indexes, student);
+      if (!patchItem) continue;
+      const syncKey = `${student.id}|${[...patchItem.removedFeeIds].sort().join(",")}|${indexes.paidByStudentId.get(student.id) || 0}`;
+      if (syncedOptionalRemovalRef.current.has(syncKey)) continue;
+      pendingStudents.push(student);
+      newKeys.push(syncKey);
+    }
+    if (!pendingStudents.length) return;
+    newKeys.forEach((key) => syncedOptionalRemovalRef.current.add(key));
+    syncAutoRemovedOptionalFeesForStudents({
+      students: pendingStudents,
+      indexes,
+      schoolId,
+      year,
+      profile,
+    }).catch(() => {
+      newKeys.forEach((key) => syncedOptionalRemovalRef.current.delete(key));
+    });
+  }, [reportsFetching, schoolId, year, students, indexes, profile]);
+
   const studentPromotionMeta = useMemo(() => {
     const meta = new Map();
     for (const student of students) {
@@ -617,7 +646,7 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
     const studentPayments = indexes.paymentsByStudent.get(student.id) || [];
     return getStudentFeeTypesIndexed(indexes, student).flatMap((fee) => {
       const expected = Number(fee.amount || 0);
-      if (expected <= 0) return [];
+      if (expected <= 0 || fee.isSuspended) return [];
       let covered = 0;
       return studentPayments
         .filter((payment) => payment.feeTypeId === fee.id)
@@ -885,20 +914,21 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
       .filter((fee) => Number(fee.amount || 0) > 0)
       .map((fee) => {
         const feeName = indexes.feeNameById.get(fee.feeNameId);
+        const baseName = feeName?.name || fee.name || "Fee";
         const expected = Number(fee.amount || 0);
         const feePayments = studentPayments
           .filter((payment) => payment.feeTypeId === fee.id)
-          .sort((a, b) => compareDates(b.paidAt, a.paidAt));
+          .sort((a, b) => compareDates(a.paidAt, b.paidAt));
         const paid = feePayments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
         const balance = expected - paid;
         return {
           feeTypeId: fee.id,
-          feeName: feeName?.name || fee.name || "Fee",
+          feeName: fee.isSuspended ? `${baseName} (Suspended)` : baseName,
           bankInfo: feeBankInfo(fee),
           expected,
           paid,
           balance,
-          status: paid >= expected ? "Paid" : paid > 0 ? "Partial" : "Unpaid",
+          status: fee.isSuspended ? "Suspended" : paid >= expected ? "Paid" : paid > 0 ? "Partial" : "Unpaid",
           payments: feePayments.map((payment) => ({
             id: payment.id,
             rawDate: payment.paidAt,

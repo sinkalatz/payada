@@ -334,7 +334,7 @@ export function RoutesManager({ schoolId, year, profile, currentSchool }) {
     for (const student of students) {
       if (!isActiveStudent(student)) continue;
       const studentFees = getStudentFeeTypesIndexed(indexes, student);
-      const routeFees = studentFees.filter((fee) => feeRequiresRoute(fee, indexes.feeNameById));
+      const routeFees = studentFees.filter((fee) => !fee.isSuspended && feeRequiresRoute(fee, indexes.feeNameById));
       if (routeFees.length === 0) continue;
       let expected = 0;
       let paid = 0;

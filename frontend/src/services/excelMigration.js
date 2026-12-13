@@ -15,11 +15,13 @@ import {
 import {
   classOrderValue,
   feeAmountForStudent,
+  feeIsOptional,
   makeSessionId,
   nextRouteNumberMeta,
   resolveStudentRoute,
   routeNumberLabel,
   schoolRoutesForYear,
+  studentFeeSuspension,
   studentPromotionPayload,
 } from "../utils/appHelpers";
 
@@ -388,6 +390,7 @@ export async function downloadSchoolYearExcelTemplate({
       { header: "Fee Name", key: "feeName", width: 24 },
       { header: "Class Name", key: "className", width: 20 },
       { header: "Amount", key: "amount", width: 16, numFmt: "#,##0" },
+      { header: "Fee Requirement", key: "feeRequirement", width: 20 },
       { header: "Payment Periods", key: "periods", width: 28 },
       { header: "Assign Routes (Yes/No)", key: "assignRoutes", width: 22 },
       { header: "Bank Name", key: "bankName", width: 18 },
@@ -416,6 +419,7 @@ export async function downloadSchoolYearExcelTemplate({
               feeName: fn?.name || ft.name || "",
               className: ft.className || cls?.name || "",
               amount: Number(ft.amount || fn?.amount || 0),
+              feeRequirement: feeIsOptional(ft, feeNameById) ? "Optional" : "Mandatory",
               periods: periodsText,
               assignRoutes: ft.assignRoutes || fn?.assignRoutes ? "Yes" : "No",
               bankName: ft.bankName || bank?.bankName || "",
@@ -428,6 +432,7 @@ export async function downloadSchoolYearExcelTemplate({
               feeName: "Tuition Fee",
               className: "Form I",
               amount: 600000,
+              feeRequirement: "Mandatory",
               periods: "Term 1:300000; Term 2:300000",
               assignRoutes: "No",
               bankName: "CRDB",
@@ -911,10 +916,15 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
           totalSkippedRows += 1;
           return;
         }
+        const reqText = cleanStr(
+          cellByAliases(row, hm, ["Fee Requirement", "Fee Requirement (Mandatory/Optional)", "Requirement", "Optional (Yes/No)", "Optional"]),
+        ).toLowerCase();
+        const isOptional = reqText === "optional" || reqText === "yes" || reqText === "true" || reqText === "1";
         parsedSheets.feeStructure.push({
           feeName,
           className,
           amount,
+          isOptional,
           periodsText: cleanStr(cellByAliases(row, hm, ["Payment Periods", "Periods", "Terms"])),
           assignRoutes: parseBool(cellByAliases(row, hm, ["Assign Routes (Yes/No)", "Assign Routes", "Routes"]), false),
           bankName: cleanStr(cellByAliases(row, hm, ["Bank Name", "Bank"])).toUpperCase(),
@@ -1296,10 +1306,17 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
       dbFeeTypes.forEach((ft) => {
         const clsName = dbClassById.get(ft.classId)?.name || ft.className || "";
         const fnName = dbFeeNameById.get(ft.feeNameId)?.name || ft.name || "";
-        setSimFee(clsName, fnName, ft.amount, { id: ft.id, assignRoutes: Boolean(ft.assignRoutes) });
+        setSimFee(clsName, fnName, ft.amount, {
+          id: ft.id,
+          assignRoutes: Boolean(ft.assignRoutes),
+          isOptional: feeIsOptional(ft, dbFeeNameById),
+        });
       });
       parsedSheets.feeStructure.forEach((row) => {
-        setSimFee(row.className, row.feeName, row.amount, { assignRoutes: Boolean(row.assignRoutes) });
+        setSimFee(row.className, row.feeName, row.amount, {
+          assignRoutes: Boolean(row.assignRoutes),
+          isOptional: Boolean(row.isOptional),
+        });
       });
       simFeesByClassAndName.forEach((item) => {
         if (!simFeesByClassKey.has(item.classKey)) simFeesByClassKey.set(item.classKey, []);
@@ -1446,13 +1463,20 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
             ? new Set(existingStudent.assignedFeeTypeIds)
             : null;
           const applicableFees = rawClassFees
-            .filter((ft) => !assignedSet || !ft.id || assignedSet.has(ft.id))
+            .filter((ft) => {
+              if (existingStudent && ft.id && studentFeeSuspension(existingStudent, ft.id)) return false;
+              if (!ft.isOptional) return true;
+              return Boolean(assignedSet && ft.id && assignedSet.has(ft.id));
+            })
             .map((ft) => ({
               ...ft,
               amount: existingStudent && ft.id ? feeAmountForStudent(ft, existingStudent) : Number(ft.amount || 0),
             }))
             .filter((ft) => Number(ft.amount || 0) > 0);
 
+          const mandatoryRequiredFee = applicableFees
+            .filter((ft) => !ft.isOptional)
+            .reduce((sum, ft) => sum + Number(ft.amount || 0), 0);
           const requiredFee = applicableFees.reduce((sum, ft) => sum + Number(ft.amount || 0), 0);
 
           const matchedIncoming = incomingPaymentsByRowKey.get(row.rowKey) || [];
@@ -1489,8 +1513,11 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
           remainingDbPays.forEach((entry) => {
             if (!entry.consumed) totalPaid += entry.amount;
           });
-          const balance = Math.max(requiredFee - totalPaid, 0);
-          const hasConfiguredFees = applicableFees.length > 0 && requiredFee > 0;
+          const effectiveRequiredFee = mandatoryRequiredFee > 0 && totalPaid >= mandatoryRequiredFee && requiredFee > totalPaid
+            ? applicableFees.reduce((sum, ft) => sum + (!ft.isOptional ? Number(ft.amount || 0) : 0), 0)
+            : requiredFee;
+          const balance = Math.max(effectiveRequiredFee - totalPaid, 0);
+          const hasConfiguredFees = applicableFees.length > 0 && effectiveRequiredFee > 0;
           const feeCompleted = hasConfiguredFees && balance <= 0;
 
           // Auto-detect if this student existed in previous year (by ID link, Admission No, or same Full Name)
@@ -1910,7 +1937,7 @@ export async function executeSchoolYearExcelMigration({
     return created;
   }
 
-  function ensureFeeName(name, amount, assignRoutes = false, periodsText = "") {
+  function ensureFeeName(name, amount, assignRoutes = false, periodsText = "", isOptional = false) {
     const k = normKey(name);
     const existing = feeNameByName.get(k);
     if (existing) {
@@ -1922,6 +1949,7 @@ export async function executeSchoolYearExcelMigration({
           batch.update(doc(db, "feeNames", existing.id), {
             amount: amount > 0 ? amount : Number(existing.amount || 0),
             assignRoutes: Boolean(assignRoutes || existing.assignRoutes),
+            isOptional: Boolean(isOptional || existing.isOptional),
             periodCount: paymentPeriods.length || existing.periodCount || 1,
             paymentPeriods,
             updatedAt: serverTimestamp(),
@@ -1938,6 +1966,7 @@ export async function executeSchoolYearExcelMigration({
       name: cleanStr(name),
       amount: Number(amount || 0),
       assignRoutes: Boolean(assignRoutes),
+      isOptional: Boolean(isOptional),
       periodCount: paymentPeriods.length,
       paymentPeriods,
       schoolId,
@@ -2017,7 +2046,7 @@ export async function executeSchoolYearExcelMigration({
   reportProgress(28, "Preparing fee structure & bank accounts...");
   preview.parsedSheets.feeStructure.forEach((row) => {
     const cls = ensureClass(row.className);
-    const fn = ensureFeeName(row.feeName, row.amount, row.assignRoutes, row.periodsText);
+    const fn = ensureFeeName(row.feeName, row.amount, row.assignRoutes, row.periodsText, row.isOptional);
     const bank = ensureFeeBank(fn, row.bankName, row.accountName, row.accountNo);
     const ftKey = `${fn.id}|${cls.id}`;
     const existingFt = feeTypeByFeeAndClass.get(ftKey);
@@ -2025,6 +2054,7 @@ export async function executeSchoolYearExcelMigration({
       feeNameId: fn.id,
       name: fn.name,
       assignRoutes: Boolean(row.assignRoutes || fn.assignRoutes),
+      isOptional: Boolean(row.isOptional || fn.isOptional),
       classId: cls.id,
       className: cls.name,
       classCode: cls.classCode || `class${cls.classIndex ?? 0}`,
@@ -2218,6 +2248,7 @@ export async function executeSchoolYearExcelMigration({
         feeNameId: fn.id,
         name: fn.name,
         assignRoutes: Boolean(fn.assignRoutes),
+        isOptional: Boolean(fn.isOptional),
         classId: targetClass.id,
         className: targetClass.name,
         classCode: targetClass.classCode || "class0",
@@ -2722,12 +2753,23 @@ export async function executeSchoolYearExcelMigration({
       const classFees = finalFeeTypesByClassId.get(student.classId || classObj.id) || [];
       const assignedSet = Array.isArray(student.assignedFeeTypeIds) ? new Set(student.assignedFeeTypeIds) : null;
       const applicableFees = classFees
-        .filter((ft) => !assignedSet || assignedSet.has(ft.id))
-        .map((ft) => ({ ...ft, amount: feeAmountForStudent(ft, student) }))
+        .filter((ft) => {
+          if (studentFeeSuspension(student, ft.id)) return false;
+          const opt = feeIsOptional(ft, feeNameById);
+          if (!opt) return true;
+          return Boolean(assignedSet && assignedSet.has(ft.id));
+        })
+        .map((ft) => ({ ...ft, amount: feeAmountForStudent(ft, student), isOptional: feeIsOptional(ft, feeNameById) }))
         .filter((ft) => Number(ft.amount || 0) > 0);
+      const requiredMandatory = applicableFees
+        .filter((ft) => !ft.isOptional)
+        .reduce((sum, ft) => sum + Number(ft.amount || 0), 0);
       const requiredTotal = applicableFees.reduce((sum, ft) => sum + Number(ft.amount || 0), 0);
       const paidTotal = finalPaidByStudentId.get(student.id) || 0;
-      if (requiredTotal <= 0 || paidTotal < requiredTotal) {
+      const effectiveRequired = requiredMandatory > 0 && paidTotal >= requiredMandatory && requiredTotal > paidTotal
+        ? requiredMandatory
+        : requiredTotal;
+      if (effectiveRequired <= 0 || paidTotal < effectiveRequired) {
         counts.promotedStudents.skipped += 1;
         return;
       }

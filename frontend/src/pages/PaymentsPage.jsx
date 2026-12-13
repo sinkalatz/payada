@@ -11,6 +11,7 @@ import {
   isActiveStudent,
   buildSchoolFeeIndexes,
   getStudentFeeTypesIndexed,
+  buildStudentOptionalAutoRemovalPatch,
   useScoped,
 } from "../utils/appHelpers";
 
@@ -80,9 +81,10 @@ export function EditPaymentModal({ payment, studentName, maxAmount, onSave, onCl
 export function Payments({ schoolId, year, profile, dateFilter, onDateFilterChange }) {
   const { items: students, loading: studentsLoading } = useScoped("students", schoolId, year, "fullName");
   const { items: classes, loading: classesLoading } = useScoped("classes", schoolId, year, "name");
+  const { items: feeNames, loading: feeNamesLoading } = useScoped("feeNames", schoolId, year, "name");
   const { items: feeTypes, loading: feeTypesLoading } = useScoped("feeTypes", schoolId, year, "name");
   const { items: payments, loading: paymentsLoading } = useScoped("payments", schoolId, year, "paidAt");
-  const paymentsFetching = studentsLoading || classesLoading || feeTypesLoading || paymentsLoading;
+  const paymentsFetching = studentsLoading || classesLoading || feeNamesLoading || feeTypesLoading || paymentsLoading;
   const [editingPayment, setEditingPayment] = useState(null);
   const [deletingPayment, setDeletingPayment] = useState(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
@@ -91,7 +93,7 @@ export function Payments({ schoolId, year, profile, dateFilter, onDateFilterChan
   const canDeletePayments = ["super_admin", "school_admin", "accountant"].includes(profile.role);
 
   const { indexes, studentById, indexedPayments } = useMemo(() => {
-    const indexes = buildSchoolFeeIndexes(classes, feeTypes, payments);
+    const indexes = buildSchoolFeeIndexes(classes, feeTypes, payments, feeNames);
     const studentById = new Map();
     const activeIds = new Set();
     students.forEach((student) => {
@@ -131,7 +133,7 @@ export function Payments({ schoolId, year, profile, dateFilter, onDateFilterChan
       });
     }
     return { indexes, studentById, indexedPayments: list };
-  }, [classes, feeTypes, payments, students]);
+  }, [classes, feeTypes, feeNames, payments, students]);
 
   const filteredPayments = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
@@ -167,6 +169,14 @@ export function Payments({ schoolId, year, profile, dateFilter, onDateFilterChan
       updatedAt: serverTimestamp(),
       updatedBy: profile.uid,
     });
+    const student = studentById.get(draft.studentId);
+    const delta = Number(amount || 0) - Number(draft.amount || 0);
+    if (student && delta > 0 && draft.feeTypeId) {
+      const autoRemoval = buildStudentOptionalAutoRemovalPatch(indexes, student, { [draft.feeTypeId]: delta });
+      if (autoRemoval) {
+        await updateDoc(doc(db, "students", student.id), autoRemoval.patch);
+      }
+    }
     recordActivity({
       action: "payments.updated",
       actor: profile,

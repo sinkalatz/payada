@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { CircleDollarSign, Download, Pencil, Plus, Route, Search, Upload, UserCheck, UserX } from "lucide-react";
 import { Timestamp, addDoc, collection, db, doc, serverTimestamp, updateDoc, writeBatch } from "../services/dbClient";
 import { Loader, Modal, Panel, DataTable } from "../components/UiPrimitives";
@@ -25,11 +25,16 @@ import {
   classOrderValue,
   schoolRoutesForYear,
   feeRequiresRoute,
+  feeIsOptional,
+  feeHasExplicitRequirement,
   resolveStudentRoute,
   isActiveStudent,
   buildSchoolFeeIndexes,
   getAssignableFeeTypesIndexed,
+  resolveStudentFeeBreakdown,
   getStudentFeeTypesIndexed,
+  buildStudentOptionalAutoRemovalPatch,
+  syncAutoRemovedOptionalFeesForStudents,
   buildPaymentBreakdown,
   reportBalanceDisplay,
   reportPaymentsTop,
@@ -373,6 +378,8 @@ const EMPTY_STUDENT_FORM = {
   routeId: "",
   assignedFeeTypeIds: [],
   customFeeAmounts: {},
+  suspendedFees: {},
+  pinnedOptionalFeeTypeIds: [],
 };
 
 export function RegisterStudentModal({ year, schoolId, orderedClasses, indexes, routes = [], onSave, onClose }) {
@@ -386,7 +393,7 @@ export function RegisterStudentModal({ year, schoolId, orderedClasses, indexes, 
   );
   const selectedFeeIds = Array.isArray(form.assignedFeeTypeIds)
     ? form.assignedFeeTypeIds
-    : classFees.map((f) => f.id);
+    : classFees.filter((f) => !feeIsOptional(f, indexes.feeNameById)).map((f) => f.id);
   const requiresRoute = useMemo(
     () => classFees.some((fee) => selectedFeeIds.includes(fee.id) && feeRequiresRoute(fee, indexes.feeNameById)),
     [classFees, selectedFeeIds, indexes.feeNameById],
@@ -395,27 +402,37 @@ export function RegisterStudentModal({ year, schoolId, orderedClasses, indexes, 
   function handleClassChange(classId) {
     const nextFees = getAssignableFeeTypesIndexed(indexes, classId);
     const customFeeAmounts = { ...(form.customFeeAmounts || {}) };
+    const mandatoryIds = [];
     nextFees.forEach((fee) => {
-      if (customFeeAmounts[fee.id] === undefined || customFeeAmounts[fee.id] === "") {
-        customFeeAmounts[fee.id] = Number(fee.amount || 0);
+      const isOptional = feeIsOptional(fee, indexes.feeNameById);
+      if (!isOptional) {
+        mandatoryIds.push(fee.id);
+        if (customFeeAmounts[fee.id] === undefined || customFeeAmounts[fee.id] === "") {
+          customFeeAmounts[fee.id] = Number(fee.amount || 0);
+        }
       }
     });
+    setError("");
     setForm({
       ...form,
       classId,
-      assignedFeeTypeIds: nextFees.map((fee) => fee.id),
+      assignedFeeTypeIds: mandatoryIds,
       customFeeAmounts,
     });
   }
 
   function toggleFee(feeTypeId) {
+    const fee = indexes.feeTypeById.get(feeTypeId);
+    if (!feeIsOptional(fee, indexes.feeNameById)) {
+      setError("Mandatory fees are required for all students in this class.");
+      return;
+    }
     const current = new Set(selectedFeeIds);
     const customFeeAmounts = { ...(form.customFeeAmounts || {}) };
     if (current.has(feeTypeId)) {
       current.delete(feeTypeId);
       delete customFeeAmounts[feeTypeId];
     } else {
-      const fee = indexes.feeTypeById.get(feeTypeId);
       current.add(feeTypeId);
       customFeeAmounts[feeTypeId] = customFeeAmounts[feeTypeId] ?? Number(fee?.amount || 0);
     }
@@ -450,29 +467,45 @@ export function RegisterStudentModal({ year, schoolId, orderedClasses, indexes, 
         <label className="stream-field">Stream<select required value={form.stream} onChange={(e) => setForm({ ...form, stream: e.target.value })}>{streams.map((stream) => <option key={stream} value={stream}>{stream}</option>)}</select></label>
         <label>Guardian name<input value={form.guardianName} onChange={(e) => setForm({ ...form, guardianName: capitalizeEach(e.target.value) })} /></label>
         <label>Phone<input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></label>
-        <div className="checkbox-group full-span">
-          <span>Student fees</span>
+        <div className="checkbox-group student-fees-stack full-span">
+          <span>Student fees (Mandatory fees apply automatically; check Optional fees only if assigned to this student)</span>
           {classFees.length === 0 ? <p className="empty-inline">Select class first.</p> : classFees.map((fee) => {
-            const checked = selectedFeeIds.includes(fee.id);
+            const isOptional = feeIsOptional(fee, indexes.feeNameById);
+            const checked = isOptional ? selectedFeeIds.includes(fee.id) : true;
             const hasRoute = feeRequiresRoute(fee, indexes.feeNameById);
             return (
-              <div className="checkbox-line student-fee-line" key={fee.id}>
-                <label>
-                  <input type="checkbox" checked={checked} onChange={() => toggleFee(fee.id)} />
-                  <span>{fee.name} - {money.format(fee.amount || 0)}{hasRoute ? " (Route)" : ""}</span>
-                </label>
-                {checked && (
-                  <input
-                    type="number"
-                    min="0"
-                    value={form.customFeeAmounts?.[fee.id] ?? fee.amount ?? ""}
-                    onChange={(e) => setForm({
-                      ...form,
-                      customFeeAmounts: { ...(form.customFeeAmounts || {}), [fee.id]: e.target.value },
-                    })}
-                    aria-label={`${fee.name} student amount`}
-                  />
-                )}
+              <div className="student-fee-card" key={fee.id}>
+                <div className="student-fee-card-top">
+                  <label className="student-fee-check">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!isOptional}
+                      onChange={() => toggleFee(fee.id)}
+                    />
+                    <span>
+                      {fee.name} - {money.format(fee.amount || 0)}{" "}
+                      <span className={`fee-req-badge ${isOptional ? "optional" : "mandatory"}`}>
+                        {isOptional ? "Optional" : "Mandatory"}
+                      </span>
+                      {hasRoute ? <> <span className="route-badge">Route</span></> : null}
+                    </span>
+                  </label>
+                  {checked && (
+                    <div className="student-fee-controls">
+                      <input
+                        type="number"
+                        min="0"
+                        value={form.customFeeAmounts?.[fee.id] ?? fee.amount ?? ""}
+                        onChange={(e) => setForm({
+                          ...form,
+                          customFeeAmounts: { ...(form.customFeeAmounts || {}), [fee.id]: e.target.value },
+                        })}
+                        aria-label={`${fee.name} student amount`}
+                      />
+                    </div>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -511,17 +544,40 @@ export function EditStudentModal({ student, year, orderedClasses, indexes, route
       return;
     }
     const baseFees = getAssignableFeeTypesIndexed(indexes, student.classId);
-    const assignedFeeTypeIds = Array.isArray(student.assignedFeeTypeIds)
-      ? student.assignedFeeTypeIds
-      : baseFees.map((fee) => fee.id);
+    const hasExplicitList = Array.isArray(student.assignedFeeTypeIds);
+    const initialSet = new Set(
+      hasExplicitList
+        ? student.assignedFeeTypeIds
+        : baseFees.filter((fee) => !feeIsOptional(fee, indexes.feeNameById)).map((fee) => fee.id),
+    );
+    const suspendedFees = student.suspendedFees && typeof student.suspendedFees === "object"
+      ? Object.fromEntries(
+        Object.entries(student.suspendedFees)
+          .filter(([, entry]) => entry && typeof entry === "object" && String(entry.reason || "").trim())
+          .map(([k, entry]) => [k, { ...entry }]),
+      )
+      : {};
     const customFeeAmounts = { ...(student.customFeeAmounts || {}) };
     baseFees.forEach((fee) => {
+      const isOptional = feeIsOptional(fee, indexes.feeNameById);
+      const explicitReq = feeHasExplicitRequirement(fee, indexes.feeNameById);
+      const paid = indexes.paidByStudentFeeKey.get(`${student.id}|${fee.id}`) || 0;
+      if ((!isOptional && explicitReq) || suspendedFees[fee.id] || paid > 0) {
+        initialSet.add(fee.id);
+      }
       if (customFeeAmounts[fee.id] === undefined || customFeeAmounts[fee.id] === "") {
         customFeeAmounts[fee.id] = Number(fee.amount || 0);
       }
     });
     const matchedRoute = resolveStudentRoute(student, routes);
-    setDraft({ ...student, routeId: matchedRoute ? matchedRoute.id : (student.routeId || ""), assignedFeeTypeIds, customFeeAmounts });
+    setDraft({
+      ...student,
+      routeId: matchedRoute ? matchedRoute.id : (student.routeId || ""),
+      assignedFeeTypeIds: [...initialSet],
+      customFeeAmounts,
+      suspendedFees,
+      pinnedOptionalFeeTypeIds: Array.isArray(student.pinnedOptionalFeeTypeIds) ? [...student.pinnedOptionalFeeTypeIds] : [],
+    });
     setError("");
   }, [student, indexes, routes]);
 
@@ -534,8 +590,16 @@ export function EditStudentModal({ student, year, orderedClasses, indexes, route
     [draft, classFees],
   );
   const requiresRoute = useMemo(
-    () => classFees.some((fee) => selectedFeeIds.includes(fee.id) && feeRequiresRoute(fee, indexes.feeNameById)),
-    [classFees, selectedFeeIds, indexes.feeNameById],
+    () => classFees.some((fee) => (
+      selectedFeeIds.includes(fee.id)
+      && !draft?.suspendedFees?.[fee.id]
+      && feeRequiresRoute(fee, indexes.feeNameById)
+    )),
+    [classFees, selectedFeeIds, draft?.suspendedFees, indexes.feeNameById],
+  );
+  const mandatoryAlreadyCleared = useMemo(
+    () => (draft ? resolveStudentFeeBreakdown(indexes, draft).mandatoryCleared : false),
+    [indexes, draft],
   );
 
   if (!student || !draft) return null;
@@ -543,38 +607,124 @@ export function EditStudentModal({ student, year, orderedClasses, indexes, route
   function handleClassChange(classId) {
     const nextFees = getAssignableFeeTypesIndexed(indexes, classId);
     const customFeeAmounts = { ...(draft.customFeeAmounts || {}) };
+    const mandatoryIds = [];
     nextFees.forEach((fee) => {
-      if (customFeeAmounts[fee.id] === undefined || customFeeAmounts[fee.id] === "") {
-        customFeeAmounts[fee.id] = Number(fee.amount || 0);
+      if (!feeIsOptional(fee, indexes.feeNameById)) {
+        mandatoryIds.push(fee.id);
+        if (customFeeAmounts[fee.id] === undefined || customFeeAmounts[fee.id] === "") {
+          customFeeAmounts[fee.id] = Number(fee.amount || 0);
+        }
       }
     });
     setError("");
     setDraft({
       ...draft,
       classId,
-      assignedFeeTypeIds: nextFees.map((fee) => fee.id),
+      assignedFeeTypeIds: mandatoryIds,
       customFeeAmounts,
+      suspendedFees: {},
+      pinnedOptionalFeeTypeIds: [],
     });
   }
 
   function toggleFee(feeTypeId) {
+    const fee = indexes.feeTypeById.get(feeTypeId);
+    const isOptional = feeIsOptional(fee, indexes.feeNameById);
     const current = new Set(selectedFeeIds);
     const customFeeAmounts = { ...(draft.customFeeAmounts || {}) };
-    if (current.has(feeTypeId)) {
+    const isSuspended = Boolean(draft.suspendedFees?.[feeTypeId]);
+    if (isSuspended) {
+      setError("Resume this fee first before changing its assignment.");
+      return;
+    }
+    const isCurrentlyAssigned = current.has(feeTypeId);
+    const paid = indexes.paidByStudentFeeKey.get(`${draft.id}|${feeTypeId}`) || 0;
+    if (!isOptional && (feeHasExplicitRequirement(fee, indexes.feeNameById) || isCurrentlyAssigned)) {
+      setError("Mandatory fees apply to every student in this class. Click 'Suspend fee' if this student has a valid reason.");
+      return;
+    }
+    const pinned = new Set(draft.pinnedOptionalFeeTypeIds || []);
+    if (isCurrentlyAssigned) {
+      if (paid > 0) {
+        setError(`${fee?.name || "This fee"} already has recorded payments (${money.format(paid)}). Click 'Suspend fee' with a reason instead.`);
+        return;
+      }
       current.delete(feeTypeId);
       delete customFeeAmounts[feeTypeId];
+      pinned.delete(feeTypeId);
     } else {
-      const fee = indexes.feeTypeById.get(feeTypeId);
       current.add(feeTypeId);
       customFeeAmounts[feeTypeId] = customFeeAmounts[feeTypeId] ?? Number(fee?.amount || 0);
+      if (isOptional && mandatoryAlreadyCleared) {
+        pinned.add(feeTypeId);
+      }
     }
     setError("");
-    setDraft({ ...draft, assignedFeeTypeIds: [...current], customFeeAmounts });
+    setDraft({
+      ...draft,
+      assignedFeeTypeIds: [...current],
+      customFeeAmounts,
+      pinnedOptionalFeeTypeIds: [...pinned],
+    });
+  }
+
+  function toggleSuspendFee(fee) {
+    const nextSuspended = { ...(draft.suspendedFees || {}) };
+    const nextAssigned = new Set(selectedFeeIds);
+    const nextPinned = new Set(draft.pinnedOptionalFeeTypeIds || []);
+    const nextCustom = { ...(draft.customFeeAmounts || {}) };
+    if (nextSuspended[fee.id]) {
+      delete nextSuspended[fee.id];
+      nextAssigned.add(fee.id);
+      if (nextCustom[fee.id] === undefined || nextCustom[fee.id] === "") {
+        nextCustom[fee.id] = Number(fee.amount || 0);
+      }
+    } else {
+      nextSuspended[fee.id] = {
+        reason: "",
+        feeName: fee.name || "",
+      };
+      nextAssigned.add(fee.id);
+      nextPinned.delete(fee.id);
+      if (nextCustom[fee.id] === undefined || nextCustom[fee.id] === "") {
+        nextCustom[fee.id] = Number(fee.amount || 0);
+      }
+    }
+    setError("");
+    setDraft({
+      ...draft,
+      assignedFeeTypeIds: [...nextAssigned],
+      customFeeAmounts: nextCustom,
+      suspendedFees: nextSuspended,
+      pinnedOptionalFeeTypeIds: [...nextPinned],
+    });
+  }
+
+  function setSuspensionReason(feeTypeId, reason) {
+    setError("");
+    setDraft((current) => ({
+      ...current,
+      suspendedFees: {
+        ...(current.suspendedFees || {}),
+        [feeTypeId]: {
+          ...(current.suspendedFees?.[feeTypeId] || {}),
+          reason,
+        },
+      },
+    }));
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
     setError("");
+    const missingReasonEntry = Object.entries(draft.suspendedFees || {}).find(
+      ([, entry]) => entry && !String(entry.reason || "").trim(),
+    );
+    if (missingReasonEntry) {
+      const feeObj = indexes.feeTypeById.get(missingReasonEntry[0]);
+      setError(`Please enter a suspension reason for ${feeObj?.name || missingReasonEntry[1]?.feeName || "the suspended fee"}.`);
+      return;
+    }
     if (requiresRoute && !draft.routeId) {
       setError("Select a route for this student because one of the selected fees requires a route.");
       return;
@@ -600,32 +750,86 @@ export function EditStudentModal({ student, year, orderedClasses, indexes, route
         <label className="stream-field">Stream<select required value={draft.stream || "A"} onChange={(e) => setDraft({ ...draft, stream: e.target.value })}>{streams.map((stream) => <option key={stream} value={stream}>{stream}</option>)}</select></label>
         <label>Guardian name<input value={draft.guardianName || ""} onChange={(e) => setDraft({ ...draft, guardianName: capitalizeEach(e.target.value) })} /></label>
         <label>Phone<input value={draft.phone || ""} onChange={(e) => setDraft({ ...draft, phone: e.target.value })} /></label>
-        <div className="checkbox-group full-span">
-          <span>Student fees</span>
+        <div className="checkbox-group student-fees-stack full-span">
+          <span>Student fees (You can suspend any fee for this student with a required reason)</span>
           {classFees.length === 0 ? <p className="empty-inline">Select class first.</p> : classFees.map((fee) => {
+            const isOptional = feeIsOptional(fee, indexes.feeNameById);
+            const suspension = draft.suspendedFees?.[fee.id] || null;
+            const isSuspended = Boolean(suspension);
             const checked = selectedFeeIds.includes(fee.id);
             const paid = indexes.paidByStudentFeeKey.get(`${draft.id}|${fee.id}`) || 0;
             const hasRoute = feeRequiresRoute(fee, indexes.feeNameById);
+            const mandatoryLocked = !isOptional && (feeHasExplicitRequirement(fee, indexes.feeNameById) || checked);
+            const canToggleSuspend = isSuspended || checked || mandatoryLocked;
             return (
-              <div className="checkbox-line student-fee-line" key={fee.id}>
-                <label>
-                  <input type="checkbox" checked={checked} onChange={() => toggleFee(fee.id)} />
-                  <span>{fee.name} - {money.format(fee.amount || 0)}{hasRoute ? " (Route)" : ""}</span>
-                </label>
-                {checked && (
-                  <input
-                    type="number"
-                    min={paid}
-                    value={draft.customFeeAmounts?.[fee.id] ?? fee.amount ?? ""}
-                    onChange={(e) => {
-                      setError("");
-                      setDraft({
-                        ...draft,
-                        customFeeAmounts: { ...(draft.customFeeAmounts || {}), [fee.id]: e.target.value },
-                      });
-                    }}
-                    aria-label={`${fee.name} student amount`}
-                  />
+              <div className={`student-fee-card ${isSuspended ? "is-suspended" : ""}`} key={fee.id}>
+                <div className="student-fee-card-top">
+                  <label className="student-fee-check">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={isSuspended || mandatoryLocked}
+                      onChange={() => toggleFee(fee.id)}
+                    />
+                    <span>
+                      {fee.name} - {money.format(fee.amount || 0)}{" "}
+                      <span className={`fee-req-badge ${isOptional ? "optional" : "mandatory"}`}>
+                        {isOptional ? "Optional" : "Mandatory"}
+                      </span>
+                      {hasRoute ? <> <span className="route-badge">Route</span></> : null}
+                      {isSuspended ? <> <span className="fee-req-badge suspended">Suspended</span></> : null}
+                    </span>
+                  </label>
+                  <div className="student-fee-controls">
+                    {checked && !isSuspended && (
+                      <input
+                        type="number"
+                        min={paid}
+                        value={draft.customFeeAmounts?.[fee.id] ?? fee.amount ?? ""}
+                        onChange={(e) => {
+                          setError("");
+                          setDraft({
+                            ...draft,
+                            customFeeAmounts: { ...(draft.customFeeAmounts || {}), [fee.id]: e.target.value },
+                          });
+                        }}
+                        aria-label={`${fee.name} student amount`}
+                      />
+                    )}
+                    {canToggleSuspend && (
+                      <button
+                        type="button"
+                        className={`action-button compact-button ${isSuspended ? "secondary-button" : "danger-button"}`}
+                        onClick={() => toggleSuspendFee(fee)}
+                      >
+                        {isSuspended ? "Resume fee" : "Suspend fee"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {isOptional && checked && !isSuspended && mandatoryAlreadyCleared && paid <= 0 && (
+                  <span className="fee-suspend-note">
+                    Note: Mandatory fees are already cleared; this optional fee is retained for billing until paid or removed.
+                  </span>
+                )}
+                {isSuspended && (
+                  <div className="fee-suspend-reason-box">
+                    <label>
+                      <span>Suspension reason *</span>
+                      <input
+                        type="text"
+                        required
+                        placeholder={`Enter reason for suspending ${fee.name}`}
+                        value={suspension.reason || ""}
+                        onChange={(e) => setSuspensionReason(fee.id, e.target.value)}
+                      />
+                    </label>
+                    <span className="fee-suspend-note">
+                      {paid > 0
+                        ? `Already paid (${money.format(paid)}) remains recorded; remaining balance is waived.`
+                        : `Expected amount for ${fee.name} is waived to ${money.format(0)} while suspended.`}
+                    </span>
+                  </div>
                 )}
               </div>
             );
@@ -779,7 +983,12 @@ export function PayFeesModal({ student, indexes, onSavePayment, onClose }) {
                 const overpaid = remaining < 0;
                 return (
                   <tr className={entered > 0 ? "payment-active-row" : ""} key={fee.id}>
-                    <td><strong>{fee.name}</strong></td>
+                    <td>
+                      <strong>{fee.name}</strong>{" "}
+                      <span className={`fee-req-badge ${fee.isSuspended ? "suspended" : fee.isOptional ? "optional" : "mandatory"}`}>
+                        {fee.isSuspended ? "Suspended" : fee.isOptional ? "Optional" : "Mandatory"}
+                      </span>
+                    </td>
                     <td className="money-cell">{money.format(fee.amount)}</td>
                     <td className="money-cell">{money.format(paid)}</td>
                     <td>
@@ -803,7 +1012,7 @@ export function PayFeesModal({ student, indexes, onSavePayment, onClose }) {
                         }}
                         disabled={saving}
                       />
-                    ) : "Paid"}</td>
+                    ) : fee.isSuspended ? "Suspended" : "Paid"}</td>
                   </tr>
                 );
               })}
@@ -953,15 +1162,64 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
     setShowInactiveStudents(Boolean(inactiveOnly));
   }, [inactiveOnly]);
 
+  const syncedOptionalRemovalRef = useRef(new Set());
+
+  useEffect(() => {
+    if (studentsFetching || !schoolId || !students.length) return;
+    const pendingStudents = [];
+    const newKeys = [];
+    for (const student of students) {
+      const patchItem = buildStudentOptionalAutoRemovalPatch(indexes, student);
+      if (!patchItem) continue;
+      const syncKey = `${student.id}|${[...patchItem.removedFeeIds].sort().join(",")}|${indexes.paidByStudentId.get(student.id) || 0}`;
+      if (syncedOptionalRemovalRef.current.has(syncKey)) continue;
+      pendingStudents.push(student);
+      newKeys.push(syncKey);
+    }
+    if (!pendingStudents.length) return;
+    newKeys.forEach((key) => syncedOptionalRemovalRef.current.add(key));
+    syncAutoRemovedOptionalFeesForStudents({
+      students: pendingStudents,
+      indexes,
+      schoolId,
+      year,
+      profile,
+    }).catch(() => {
+      newKeys.forEach((key) => syncedOptionalRemovalRef.current.delete(key));
+    });
+  }, [studentsFetching, schoolId, year, students, indexes, profile]);
+
   function cleanStudentPayload(payload) {
     const selectedFeeIds = Array.isArray(payload.assignedFeeTypeIds) ? payload.assignedFeeTypeIds : [];
-    const customFeeAmounts = selectedFeeIds.reduce((amounts, feeTypeId) => {
+    const cleanSuspendedFees = {};
+    if (payload.suspendedFees && typeof payload.suspendedFees === "object") {
+      Object.entries(payload.suspendedFees).forEach(([feeTypeId, entry]) => {
+        if (!entry || typeof entry !== "object") return;
+        const reason = String(entry.reason || "").trim();
+        if (!reason) return;
+        const fee = indexes.feeTypeById.get(feeTypeId);
+        cleanSuspendedFees[feeTypeId] = {
+          reason,
+          feeName: entry.feeName || fee?.name || "",
+          suspendedAt: entry.suspendedAt || todayDate(),
+          suspendedBy: entry.suspendedBy || profile?.uid || "",
+          suspendedByName: entry.suspendedByName || profile?.fullName || profile?.email || "",
+        };
+      });
+    }
+    const feeIdsForAmounts = new Set([...selectedFeeIds, ...Object.keys(cleanSuspendedFees)]);
+    const customFeeAmounts = [...feeIdsForAmounts].reduce((amounts, feeTypeId) => {
       const fee = feeTypes.find((item) => item.id === feeTypeId);
       const rawAmount = payload.customFeeAmounts?.[feeTypeId];
       amounts[feeTypeId] = Number(rawAmount !== undefined && rawAmount !== "" ? rawAmount : fee?.amount || 0);
       return amounts;
     }, {});
-    const needsRoute = selectedFeeIds.some((feeTypeId) => feeRequiresRoute(indexes.feeTypeById.get(feeTypeId), indexes.feeNameById));
+    const pinnedOptionalFeeTypeIds = Array.isArray(payload.pinnedOptionalFeeTypeIds)
+      ? payload.pinnedOptionalFeeTypeIds.filter((feeTypeId) => selectedFeeIds.includes(feeTypeId) && !cleanSuspendedFees[feeTypeId])
+      : [];
+    const needsRoute = selectedFeeIds.some(
+      (feeTypeId) => !cleanSuspendedFees[feeTypeId] && feeRequiresRoute(indexes.feeTypeById.get(feeTypeId), indexes.feeNameById),
+    );
     const chosenRoute = needsRoute && payload.routeId
       ? (routeById.get(payload.routeId) || resolveStudentRoute(payload, routes))
       : null;
@@ -974,8 +1232,10 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
       stream: payload.stream || "A",
       guardianName: capitalizeEach(payload.guardianName),
       phone: String(payload.phone || "").trim(),
-      assignedFeeTypeIds: selectedFeeIds,
+      assignedFeeTypeIds: [...new Set([...selectedFeeIds, ...Object.keys(cleanSuspendedFees)])],
       customFeeAmounts,
+      suspendedFees: cleanSuspendedFees,
+      pinnedOptionalFeeTypeIds,
       routeId: chosenRoute ? chosenRoute.id : (keepCarriedRoute ? payload.routeId : ""),
       routeCode: chosenRoute ? chosenRoute.routeCode : (keepCarriedRoute ? (payload.routeCode || "") : ""),
       routeName: chosenRoute ? chosenRoute.name : (keepCarriedRoute ? payload.routeName : ""),
@@ -991,18 +1251,19 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
     const feeRows = getStudentFeeTypesIndexed(indexes, student)
       .map((fee) => {
         const feeName = indexes.feeNameById.get(fee.feeNameId);
+        const baseName = feeName?.name || fee.name || "Fee";
         const expected = Number(fee.amount || 0);
         const feePayments = [...(indexes.paymentsByStudentFeeKey.get(`${student.id}|${fee.id}`) || [])]
-          .sort((a, b) => compareDates(b.paidAt, a.paidAt));
+          .sort((a, b) => compareDates(a.paidAt, b.paidAt));
         const paid = indexes.paidByStudentFeeKey.get(`${student.id}|${fee.id}`) || 0;
         return {
           feeTypeId: fee.id,
-          feeName: feeName?.name || fee.name || "Fee",
+          feeName: fee.isSuspended ? `${baseName} (Suspended)` : baseName,
           bankInfo: feeBankInfo(fee),
           expected,
           paid,
           balance: expected - paid,
-          status: paid >= expected ? "Paid" : paid > 0 ? "Partial" : "Unpaid",
+          status: fee.isSuspended ? "Suspended" : paid >= expected ? "Paid" : paid > 0 ? "Partial" : "Unpaid",
           payments: feePayments.map((payment) => ({
             id: payment.id,
             rawDate: payment.paidAt,
@@ -1160,7 +1421,15 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
           assignedFeeTypeIds.push(feeType.id);
           customFeeAmounts[feeType.id] = amount;
         });
-        const explicitFeeSelection = feeColumns.length > 0;
+        const classMandatoryFees = getAssignableFeeTypesIndexed(indexes, classId)
+          .filter((ft) => !feeIsOptional(ft, indexes.feeNameById));
+        classMandatoryFees.forEach((ft) => {
+          if (!assignedFeeTypeIds.includes(ft.id)) {
+            assignedFeeTypeIds.push(ft.id);
+            customFeeAmounts[ft.id] = Number(ft.amount || 0);
+          }
+        });
+        const explicitFeeSelection = feeColumns.length > 0 || classMandatoryFees.length > 0;
         const rawRouteValue = csvValue(row, headerMap, ["Route name", "Route", "routeName", "route", "routeCode"]);
         const matchedImportRoute = rawRouteValue
           ? (resolveStudentRoute({ routeName: rawRouteValue, routeCode: rawRouteValue }, routes)
@@ -1477,12 +1746,20 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
   }
 
   async function saveStudentEdit(draftPayload) {
+    const invalidSuspension = Object.entries(draftPayload.suspendedFees || {}).find(
+      ([, entry]) => entry && !String(entry.reason || "").trim(),
+    );
+    if (invalidSuspension) {
+      const feeObj = indexes.feeTypeById.get(invalidSuspension[0]);
+      return `Please enter a suspension reason for ${feeObj?.name || invalidSuspension[1]?.feeName || "the suspended fee"}.`;
+    }
     const studentData = cleanStudentPayload(draftPayload);
     const assignedFeeIds = new Set(studentData.assignedFeeTypeIds || []);
     const paidRemovedFee = payments.find((payment) => (
       payment.studentId === draftPayload.id
       && Number(payment.amount || 0) > 0
       && !assignedFeeIds.has(payment.feeTypeId)
+      && !studentData.suspendedFees?.[payment.feeTypeId]
     ));
     if (paidRemovedFee) {
       return `${paidRemovedFee.feeTypeName || "Paid fee"} already has payments, so it can't be removed from this student.`;
@@ -1490,6 +1767,7 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
     const assignable = getAssignableFeeTypesIndexed(indexes, studentData.classId);
     const underpaidFee = assignable.find((fee) => (
       assignedFeeIds.has(fee.id)
+      && !studentData.suspendedFees?.[fee.id]
       && Number(studentData.customFeeAmounts?.[fee.id] || 0) < feePaidAmount(draftPayload.id, fee.id)
     ));
     if (underpaidFee) {
@@ -1513,7 +1791,12 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
       schoolId,
       entity: "students",
       entityId: draftPayload.id,
-      details: { admissionNumber: studentData.admissionNumber, fullName: studentData.fullName, year: Number(year) },
+      details: {
+        admissionNumber: studentData.admissionNumber,
+        fullName: studentData.fullName,
+        suspendedFeesCount: Object.keys(studentData.suspendedFees || {}).length,
+        year: Number(year),
+      },
     });
     setEditingStudent(null);
     return "";
@@ -1547,7 +1830,9 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
   async function saveStudentPayment(student, paymentsToSave, studentPayment) {
     const batch = writeBatch(db);
     const paymentRefs = paymentsToSave.map((item) => ({ ...item, ref: doc(collection(db, "payments")) }));
+    const extraPaidByFeeTypeId = {};
     paymentRefs.forEach(({ fee, amount, ref }) => {
+      extraPaidByFeeTypeId[fee.id] = (extraPaidByFeeTypeId[fee.id] || 0) + Number(amount || 0);
       batch.set(ref, {
         studentId: student.id,
         feeTypeId: fee.id,
@@ -1563,6 +1848,23 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
         createdAt: serverTimestamp(),
       });
     });
+
+    const paidFeeIdSet = new Set(Object.keys(extraPaidByFeeTypeId).filter((id) => extraPaidByFeeTypeId[id] > 0));
+    const currentPinned = Array.isArray(student.pinnedOptionalFeeTypeIds) ? student.pinnedOptionalFeeTypeIds : [];
+    const nextPinnedAfterPay = currentPinned.filter((id) => !paidFeeIdSet.has(id));
+    const studentForCheck = nextPinnedAfterPay.length !== currentPinned.length
+      ? { ...student, pinnedOptionalFeeTypeIds: nextPinnedAfterPay }
+      : student;
+    const autoRemoval = buildStudentOptionalAutoRemovalPatch(indexes, studentForCheck, extraPaidByFeeTypeId);
+    if (autoRemoval) {
+      batch.update(doc(db, "students", student.id), autoRemoval.patch);
+    } else if (nextPinnedAfterPay.length !== currentPinned.length) {
+      batch.update(doc(db, "students", student.id), {
+        pinnedOptionalFeeTypeIds: nextPinnedAfterPay,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
     await batch.commit();
     recordActivity({
       action: "payments.recorded",
@@ -1576,9 +1878,28 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
         payments: paymentsToSave.map(({ fee, amount }) => ({ feeTypeId: fee.id, feeTypeName: fee.name, amount })),
         amount: paymentsToSave.reduce((sum, item) => sum + item.amount, 0),
         method: "Bank",
+        autoRemovedOptionalFeeIds: autoRemoval?.removedFeeIds || [],
         year: Number(year),
       },
     });
+    if (autoRemoval) {
+      recordActivity({
+        action: "students.optional_fees_auto_removed",
+        actor: profile,
+        schoolId,
+        entity: "students",
+        entityId: student.id,
+        details: {
+          year: Number(year),
+          count: 1,
+          students: [{
+            studentId: student.id,
+            studentName: student.fullName || "",
+            removedFeeIds: autoRemoval.removedFeeIds,
+          }],
+        },
+      });
+    }
     setPaymentStudent(null);
   }
 
@@ -1589,7 +1910,8 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
     students.forEach((student) => {
       if (isActiveStudent(student)) active.push(student);
       else inactive.push(student);
-      const fees = getStudentFeeTypesIndexed(indexes, student);
+      const breakdown = resolveStudentFeeBreakdown(indexes, student);
+      const fees = breakdown.fees.filter((fee) => Number(fee.amount || 0) > 0);
       let expected = 0;
       let hasBalance = false;
       fees.forEach((fee) => {
@@ -1598,9 +1920,15 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
         const feePaid = indexes.paidByStudentFeeKey.get(`${student.id}|${fee.id}`) || 0;
         if (feeAmt - feePaid > 0) hasBalance = true;
       });
+      const suspendedList = breakdown.fees
+        .filter((fee) => fee.isSuspended)
+        .map((fee) => ({
+          name: indexes.feeNameById.get(fee.feeNameId)?.name || fee.name || "Fee",
+          reason: fee.suspensionReason,
+        }));
       const paid = indexes.paidByStudentId.get(student.id) || 0;
       const classLabelText = `${indexes.classById.get(student.classId)?.name || "-"}-${student.stream || "A"}`;
-      const needsRoute = fees.some((fee) => feeRequiresRoute(fee, indexes.feeNameById));
+      const needsRoute = fees.some((fee) => !fee.isSuspended && feeRequiresRoute(fee, indexes.feeNameById));
       const matchedRoute = resolveStudentRoute(student, routes);
       const routeDisplay = matchedRoute
         ? `${matchedRoute.name} (${matchedRoute.routeCode})`
@@ -1609,7 +1937,16 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
       const promotedFromLabel = prevMatch
         ? `Promoted from ${prevMatch.year}${prevMatch.className ? ` (${prevMatch.className})` : ""}`
         : "";
-      summaryMap.set(student.id, { expected, paid, hasBalance, classLabel: classLabelText, needsRoute, routeDisplay, promotedFromLabel });
+      summaryMap.set(student.id, {
+        expected,
+        paid,
+        hasBalance,
+        classLabel: classLabelText,
+        needsRoute,
+        routeDisplay,
+        promotedFromLabel,
+        suspendedList,
+      });
     });
     return { activeStudents: active, inactiveStudents: inactive, studentSummaryById: summaryMap };
   }, [students, indexes, routes, prevStudentLookup]);
@@ -1634,12 +1971,17 @@ export function Students({ schoolId, year, profile, currentSchool, inactiveOnly 
   }, [studentSummaryById]);
 
   const renderStudentRow = (student) => {
-    const meta = studentSummaryById.get(student.id) || { expected: 0, paid: 0, hasBalance: false, classLabel: "-", needsRoute: false, routeDisplay: "" };
+    const meta = studentSummaryById.get(student.id) || { expected: 0, paid: 0, hasBalance: false, classLabel: "-", needsRoute: false, routeDisplay: "", suspendedList: [] };
     return [
       <div>
         <strong>{student.fullName}</strong>
         {meta.promotedFromLabel ? (
           <div className="muted" style={{ fontSize: "12px", color: "#047857" }}>{meta.promotedFromLabel}</div>
+        ) : null}
+        {meta.suspendedList?.length > 0 ? (
+          <div className="muted" style={{ fontSize: "12px", color: "var(--danger)" }}>
+            Suspended: {meta.suspendedList.map((item) => `${item.name} (${item.reason})`).join(", ")}
+          </div>
         ) : null}
         {meta.routeDisplay ? (
           <div className="muted" style={{ fontSize: "12px" }}>Route: {meta.routeDisplay}</div>

@@ -1191,6 +1191,33 @@ export function feeRequiresRoute(fee, feeNameById = null) {
   return false;
 }
 
+export function feeIsOptional(fee, feeNameById = null) {
+  if (!fee) return false;
+  if (fee.isOptional !== undefined) return Boolean(fee.isOptional);
+  if (feeNameById && fee.feeNameId) {
+    return Boolean(feeNameById.get(fee.feeNameId)?.isOptional);
+  }
+  return false;
+}
+
+export function feeHasExplicitRequirement(fee, feeNameById = null) {
+  if (!fee) return false;
+  if (fee.isOptional !== undefined) return true;
+  if (feeNameById && fee.feeNameId) {
+    return feeNameById.get(fee.feeNameId)?.isOptional !== undefined;
+  }
+  return false;
+}
+
+export function studentFeeSuspension(student, feeTypeId) {
+  if (!student || !feeTypeId) return null;
+  const entry = student?.suspendedFees?.[feeTypeId];
+  if (!entry || typeof entry !== "object") return null;
+  const reason = String(entry.reason || "").trim();
+  if (!reason) return null;
+  return { ...entry, reason };
+}
+
 export function resolveStudentRoute(student, targetRoutes = [], sourceRoutes = []) {
   if (!student) return null;
   const sourceRoute = student.routeId ? sourceRoutes.find((item) => item.id === student.routeId) : null;
@@ -1309,6 +1336,7 @@ export async function copySchoolSetupBetweenYears({
         name: item.name || "",
         amount: Number(item.amount || 0),
         assignRoutes: Boolean(item.assignRoutes),
+        isOptional: Boolean(item.isOptional),
         periodCount: item.periodCount || item.paymentPeriods?.length || 1,
         paymentPeriods: item.paymentPeriods || [],
         schoolId,
@@ -1444,6 +1472,7 @@ export async function copySchoolSetupBetweenYears({
         feeNameId: nextFeeNameId,
         name: item.name || "",
         assignRoutes: Boolean(item.assignRoutes),
+        isOptional: Boolean(item.isOptional),
         classId: nextClassId,
         className: item.className || classItem?.name || "",
         classCode: item.classCode || classItem?.classCode || "",
@@ -1786,16 +1815,183 @@ export function getAllFeeTypesForStudentIndexed(indexes, student) {
   const raw = classKey
     ? (indexes.feeTypesByClassKey.get(classKey) || [])
     : (indexes.feeTypesByClassId.get(student.classId) || []);
-  return raw.map((fee) => ({ ...fee, amount: feeAmountForStudent(fee, student) }));
+  return raw.map((fee) => ({
+    ...fee,
+    amount: feeAmountForStudent(fee, student),
+    isOptional: feeIsOptional(fee, indexes.feeNameById),
+  }));
+}
+
+export function resolveStudentFeeBreakdown(indexes, student, extraPaidByFeeTypeId = null) {
+  if (!student?.classId) {
+    return {
+      fees: [],
+      mandatoryCleared: false,
+      mandatoryExpected: 0,
+      mandatoryRemaining: 0,
+      autoRemovableOptionalIds: [],
+    };
+  }
+  const classFees = getAllFeeTypesForStudentIndexed(indexes, student);
+  const assignedSet = Array.isArray(student?.assignedFeeTypeIds) ? new Set(student.assignedFeeTypeIds) : null;
+  const pinnedSet = Array.isArray(student?.pinnedOptionalFeeTypeIds) ? new Set(student.pinnedOptionalFeeTypeIds) : new Set();
+
+  let mandatoryCount = 0;
+  let mandatoryExpected = 0;
+  let mandatoryRemaining = 0;
+
+  const evaluated = classFees.map((fee) => {
+    const rawAmount = Number(fee.amount || 0);
+    const isOptional = feeIsOptional(fee, indexes.feeNameById);
+    const explicitReq = feeHasExplicitRequirement(fee, indexes.feeNameById);
+    const suspension = studentFeeSuspension(student, fee.id);
+    const paid = Number(indexes.paidByStudentFeeKey?.get(`${student.id}|${fee.id}`) || 0)
+      + Number(extraPaidByFeeTypeId?.[fee.id] || 0);
+
+    let included = false;
+    if (suspension) {
+      included = true;
+    } else if (!isOptional) {
+      included = explicitReq ? true : (!assignedSet || assignedSet.has(fee.id) || paid > 0);
+    } else {
+      included = Boolean(assignedSet ? assignedSet.has(fee.id) : false) || paid > 0;
+    }
+
+    if (included && !isOptional && !suspension && rawAmount > 0) {
+      mandatoryCount += 1;
+      mandatoryExpected += rawAmount;
+      mandatoryRemaining += Math.max(rawAmount - paid, 0);
+    }
+
+    return {
+      fee,
+      rawAmount,
+      isOptional,
+      suspension,
+      paid,
+      included,
+    };
+  });
+
+  const mandatoryCleared = mandatoryCount > 0 && mandatoryExpected > 0 && mandatoryRemaining <= 0;
+  const autoRemovableOptionalIds = [];
+
+  if (mandatoryCleared) {
+    evaluated.forEach((item) => {
+      if (item.included && item.isOptional && !item.suspension && item.paid <= 0 && !pinnedSet.has(item.fee.id)) {
+        autoRemovableOptionalIds.push(item.fee.id);
+      }
+    });
+  }
+
+  const autoRemovedSet = new Set(autoRemovableOptionalIds);
+  const fees = evaluated
+    .filter((item) => item.included && !autoRemovedSet.has(item.fee.id))
+    .map((item) => {
+      const effectiveAmount = item.suspension
+        ? (item.paid > 0 ? item.paid : 0)
+        : item.rawAmount;
+      return {
+        ...item.fee,
+        amount: effectiveAmount,
+        originalAmount: item.rawAmount,
+        isOptional: item.isOptional,
+        isSuspended: Boolean(item.suspension),
+        suspensionReason: item.suspension?.reason || "",
+        suspendedAt: item.suspension?.suspendedAt || "",
+      };
+    });
+
+  return {
+    fees,
+    mandatoryCleared,
+    mandatoryExpected,
+    mandatoryRemaining,
+    autoRemovableOptionalIds,
+  };
 }
 
 export function getStudentFeeTypesIndexed(indexes, student) {
-  const fees = getAllFeeTypesForStudentIndexed(indexes, student);
-  if (!Array.isArray(student?.assignedFeeTypeIds)) {
-    return fees.filter((fee) => Number(fee.amount || 0) > 0);
+  return resolveStudentFeeBreakdown(indexes, student).fees.filter((fee) => Number(fee.amount || 0) > 0);
+}
+
+export function buildStudentOptionalAutoRemovalPatch(indexes, student, extraPaidByFeeTypeId = null) {
+  if (!student?.id || !isActiveStudent(student) || !Array.isArray(student.assignedFeeTypeIds)) return null;
+  const breakdown = resolveStudentFeeBreakdown(indexes, student, extraPaidByFeeTypeId);
+  const removable = breakdown.autoRemovableOptionalIds.filter((id) => (
+    student.assignedFeeTypeIds.includes(id)
+    || (student.customFeeAmounts && id in student.customFeeAmounts)
+  ));
+  if (removable.length === 0) return null;
+
+  const removeSet = new Set(removable);
+  const nextAssignedFeeTypeIds = student.assignedFeeTypeIds.filter((id) => !removeSet.has(id));
+  const nextCustomFeeAmounts = { ...(student.customFeeAmounts || {}) };
+  removable.forEach((id) => {
+    delete nextCustomFeeAmounts[id];
+  });
+  const nextPinned = Array.isArray(student.pinnedOptionalFeeTypeIds)
+    ? student.pinnedOptionalFeeTypeIds.filter((id) => !removeSet.has(id))
+    : undefined;
+  const remainingActiveFees = breakdown.fees.filter((fee) => !fee.isSuspended && Number(fee.amount || 0) > 0);
+  const stillNeedsRoute = remainingActiveFees.some((fee) => feeRequiresRoute(fee, indexes.feeNameById));
+
+  const patch = {
+    assignedFeeTypeIds: nextAssignedFeeTypeIds,
+    customFeeAmounts: nextCustomFeeAmounts,
+    ...(nextPinned !== undefined ? { pinnedOptionalFeeTypeIds: nextPinned } : {}),
+    updatedAt: serverTimestamp(),
+  };
+  if (!stillNeedsRoute && (student.routeId || student.routeCode || student.routeName)) {
+    patch.routeId = "";
+    patch.routeCode = "";
+    patch.routeName = "";
   }
-  const assigned = new Set(student.assignedFeeTypeIds);
-  return fees.filter((fee) => assigned.has(fee.id) && Number(fee.amount || 0) > 0);
+  return {
+    studentId: student.id,
+    studentName: student.fullName || "",
+    removedFeeIds: removable,
+    patch,
+  };
+}
+
+export async function syncAutoRemovedOptionalFeesForStudents({
+  students = [],
+  indexes,
+  schoolId,
+  year,
+  profile,
+}) {
+  if (!indexes || !students.length || !schoolId) return 0;
+  const updates = [];
+  for (const student of students) {
+    const item = buildStudentOptionalAutoRemovalPatch(indexes, student);
+    if (item) updates.push(item);
+  }
+  if (!updates.length) return 0;
+
+  await commitFirestoreWrites(
+    updates.map((item) => (batch) => {
+      batch.update(doc(db, "students", item.studentId), item.patch);
+    }),
+  );
+
+  recordActivity({
+    action: "students.optional_fees_auto_removed",
+    actor: profile,
+    schoolId,
+    entity: "students",
+    details: {
+      year: Number(year),
+      count: updates.length,
+      students: updates.slice(0, 20).map((item) => ({
+        studentId: item.studentId,
+        studentName: item.studentName,
+        removedFeeIds: item.removedFeeIds,
+      })),
+    },
+  });
+  return updates.length;
 }
 
 export function buildPaymentBreakdown(feeRows) {
@@ -1804,46 +2000,62 @@ export function buildPaymentBreakdown(feeRows) {
     label: feeRow.feeName || `Fee ${index + 1}`,
   }));
   const columnTotals = Object.fromEntries(paymentColumns.map((column) => [column.key, 0]));
-  const rowMap = new Map();
-  let autoRowSeq = 0;
+  const rowsByDate = new Map();
+  let globalSlotSeq = 0;
+
   feeRows.forEach((feeRow, feeIndex) => {
     const feeKey = feeRow.feeTypeId || `fee-${feeIndex}`;
     feeRow.payments.forEach((payment) => {
       const date = payment.date || "-";
       const rawReceipt = String(payment.receiptNo ?? "").trim();
-      const receiptNo = rawReceipt && rawReceipt !== "-" ? rawReceipt : "-";
-      const hasRealReceipt = receiptNo !== "-";
-      let groupKey = "";
-      if (!hasRealReceipt) {
-        autoRowSeq += 1;
-        groupKey = `single__${payment.id || autoRowSeq}`;
-      } else {
-        const baseKey = `${date}__${receiptNo}`;
-        let suffix = 0;
-        let candidateKey = baseKey;
-        while (rowMap.has(candidateKey) && Number(rowMap.get(candidateKey).amounts?.[feeKey] || 0) > 0) {
-          suffix += 1;
-          candidateKey = `${baseKey}__${suffix}`;
-        }
-        groupKey = candidateKey;
+      const receipt = rawReceipt && rawReceipt !== "-" ? rawReceipt : "";
+
+      if (!rowsByDate.has(date)) rowsByDate.set(date, []);
+      const dateRows = rowsByDate.get(date);
+
+      let targetRow = null;
+      if (receipt) {
+        targetRow = dateRows.find(
+          (row) => !Number(row.amounts?.[feeKey] || 0) && row.receiptList.includes(receipt),
+        ) || null;
       }
-      if (!rowMap.has(groupKey)) {
-        rowMap.set(groupKey, {
-          key: groupKey,
+      if (!targetRow) {
+        targetRow = dateRows.find((row) => !Number(row.amounts?.[feeKey] || 0)) || null;
+      }
+      if (!targetRow) {
+        globalSlotSeq += 1;
+        targetRow = {
+          key: `${date}__${dateRows.length + 1}`,
+          slotIndex: globalSlotSeq,
           rawDate: payment.rawDate,
           date,
-          receiptNo,
+          receiptList: [],
+          receiptNo: "-",
           amounts: {},
           total: 0,
-        });
+        };
+        dateRows.push(targetRow);
       }
-      const row = rowMap.get(groupKey);
-      row.amounts[feeKey] = Number(row.amounts[feeKey] || 0) + Number(payment.amount || 0);
-      row.total += Number(payment.amount || 0);
-      columnTotals[feeKey] = Number(columnTotals[feeKey] || 0) + Number(payment.amount || 0);
+
+      if (receipt && !targetRow.receiptList.includes(receipt)) {
+        targetRow.receiptList.push(receipt);
+        targetRow.receiptNo = targetRow.receiptList.join(", ");
+      }
+      if (compareDates(payment.rawDate, targetRow.rawDate) < 0) {
+        targetRow.rawDate = payment.rawDate;
+      }
+
+      const amount = Number(payment.amount || 0);
+      targetRow.amounts[feeKey] = Number(targetRow.amounts[feeKey] || 0) + amount;
+      targetRow.total += amount;
+      columnTotals[feeKey] = Number(columnTotals[feeKey] || 0) + amount;
     });
   });
-  const paymentRows = Array.from(rowMap.values()).sort((a, b) => compareDates(b.rawDate, a.rawDate));
+
+  const paymentRows = Array.from(rowsByDate.values())
+    .flat()
+    .sort((a, b) => compareDates(a.rawDate, b.rawDate) || a.slotIndex - b.slotIndex);
+
   return {
     paymentColumns,
     paymentRows,
@@ -1913,6 +2125,8 @@ export function studentPromotionPayload(student, classId, nextYear, resolvedRout
     importedFrom,
     assignedFeeTypeIds,
     customFeeAmounts,
+    suspendedFees,
+    pinnedOptionalFeeTypeIds,
     routeId,
     routeCode,
     routeName,
