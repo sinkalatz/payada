@@ -79,8 +79,9 @@ function parseDateValue(value) {
   if (value === undefined || value === null || value === "") return null;
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
   if (typeof value === "number" && Number.isFinite(value)) {
-    const dt = new Date(Math.round((value - 25569) * 86400 * 1000));
-    return Number.isNaN(dt.getTime()) ? null : dt;
+    const utcDt = new Date(Math.round((value - 25569) * 86400 * 1000));
+    if (Number.isNaN(utcDt.getTime())) return null;
+    return new Date(utcDt.getUTCFullYear(), utcDt.getUTCMonth(), utcDt.getUTCDate(), 12, 0, 0);
   }
   const text = cleanStr(value);
   if (!text) return null;
@@ -88,28 +89,46 @@ function parseDateValue(value) {
     const dt = new Date(`${text}T12:00:00`);
     return Number.isNaN(dt.getTime()) ? null : dt;
   }
-  const dmyMatch = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/.exec(text);
-  if (dmyMatch) {
-    const [, dd, mm, yyyy] = dmyMatch;
-    const dt = new Date(`${yyyy}-${mm.padStart(2, "0")}-${dd.padStart(2, "0")}T12:00:00`);
-    return Number.isNaN(dt.getTime()) ? null : dt;
+  const slashMatch = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/.exec(text);
+  if (slashMatch) {
+    const p1 = Number(slashMatch[1]);
+    const p2 = Number(slashMatch[2]);
+    const rawYear = slashMatch[3];
+    const yyyy = rawYear.length === 2 ? (Number(rawYear) < 70 ? 2000 + Number(rawYear) : 1900 + Number(rawYear)) : Number(rawYear);
+    let month = p2;
+    let day = p1;
+    if (p1 <= 12 && p2 > 12) {
+      month = p1;
+      day = p2;
+    } else if (p1 > 12 && p2 <= 12) {
+      day = p1;
+      month = p2;
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const dt = new Date(yyyy, month - 1, day, 12, 0, 0);
+      return Number.isNaN(dt.getTime()) ? null : dt;
+    }
   }
   const parsed = new Date(text);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
+  if (Number.isNaN(parsed.getTime())) return null;
+  return new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 12, 0, 0);
 }
 
 function formatDateYmd(value) {
   if (!value) return "";
+  let dt = null;
   if (typeof value === "object" && typeof value.toDate === "function") {
-    const dt = value.toDate();
-    return Number.isNaN(dt?.getTime?.()) ? "" : dt.toISOString().slice(0, 10);
+    dt = value.toDate();
+  } else if (typeof value === "object" && typeof value.seconds === "number") {
+    dt = new Date(value.seconds * 1000);
+  } else {
+    dt = parseDateValue(value);
   }
-  if (typeof value === "object" && typeof value.seconds === "number") {
-    const dt = new Date(value.seconds * 1000);
-    return Number.isNaN(dt.getTime()) ? "" : dt.toISOString().slice(0, 10);
-  }
-  const dt = parseDateValue(value);
-  return dt ? dt.toISOString().slice(0, 10) : "";
+  if (!dt || Number.isNaN(dt.getTime())) return "";
+  const yyyy = String(dt.getFullYear()).padStart(4, "0");
+  const mm = String(dt.getMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 function digitsOnly(value, maxLen = 12) {
@@ -970,7 +989,7 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
           className: cleanStr(cellByAliases(row, hm, ["Class Name", "Class"])),
           feeTypeName,
           amount,
-          paidDate: paidDateObj ? paidDateObj.toISOString().slice(0, 10) : `${targetYear}-01-15`,
+          paidDate: paidDateObj ? formatDateYmd(paidDateObj) : `${targetYear}-01-15`,
           method: cleanStr(cellByAliases(row, hm, ["Method", "Payment Method"])) || "Bank",
           receiptNo: cleanStr(cellByAliases(row, hm, ["Receipt No", "Receipt", "Reference"])),
           stream: cleanStr(cellByAliases(row, hm, ["Stream"])).toUpperCase(),
@@ -1437,7 +1456,8 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
           const requiredFee = applicableFees.reduce((sum, ft) => sum + Number(ft.amount || 0), 0);
 
           const matchedIncoming = incomingPaymentsByRowKey.get(row.rowKey) || [];
-          const dedupedPayMap = new Map();
+          const dbPayQueues = new Map();
+          const remainingDbPays = [];
           const existingPays = existingStudent ? (dbPaymentsByStudentId.get(existingStudent.id) || []) : [];
           existingPays.forEach((p) => {
             const ft = dbFeeTypeById.get(p.feeTypeId);
@@ -1447,18 +1467,28 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
             const sig = receipt
               ? `rcp:${fnKey}|${receipt}|${Number(p.amount || 0)}`
               : `dt:${fnKey}|${ymd}|${Number(p.amount || 0)}`;
-            dedupedPayMap.set(sig, Number(p.amount || 0));
+            const entry = { sig, amount: Number(p.amount || 0), consumed: false };
+            remainingDbPays.push(entry);
+            if (!dbPayQueues.has(sig)) dbPayQueues.set(sig, []);
+            dbPayQueues.get(sig).push(entry);
           });
+          let totalPaid = 0;
           matchedIncoming.forEach((p) => {
             const fnKey = normKey(p.feeTypeName);
             const receipt = normKey(p.receiptNo);
             const sig = receipt
               ? `rcp:${fnKey}|${receipt}|${Number(p.amount || 0)}`
               : `dt:${fnKey}|${p.paidDate}|${Number(p.amount || 0)}`;
-            dedupedPayMap.set(sig, Number(p.amount || 0));
+            const queue = dbPayQueues.get(sig);
+            const matchedDb = queue && queue.length > 0 ? queue.shift() : null;
+            if (matchedDb) {
+              matchedDb.consumed = true;
+            }
+            totalPaid += Number(p.amount || 0);
           });
-
-          const totalPaid = Array.from(dedupedPayMap.values()).reduce((sum, amt) => sum + amt, 0);
+          remainingDbPays.forEach((entry) => {
+            if (!entry.consumed) totalPaid += entry.amount;
+          });
           const balance = Math.max(requiredFee - totalPaid, 0);
           const hasConfiguredFees = applicableFees.length > 0 && requiredFee > 0;
           const feeCompleted = hasConfiguredFees && balance <= 0;
@@ -1770,14 +1800,17 @@ export async function executeSchoolYearExcelMigration({
     if (!studentByName.has(normKey(s.fullName))) studentByName.set(normKey(s.fullName), s);
   });
 
-  const paymentKeys = new Map();
+  const existingPayQueues = new Map();
+  const unconsumedExistingPayments = new Map(existingPayments.map((p) => [p.id, p]));
+  const finalPaymentsList = [];
   existingPayments.forEach((p) => {
     const ymd = formatDateYmd(p.paidAt || p.createdAt);
     const receipt = normKey(p.receiptNo);
     const key = receipt
       ? `rcp:${p.studentId}|${p.feeTypeId}|${receipt}|${Number(p.amount || 0)}`
       : `dt:${p.studentId}|${p.feeTypeId}|${ymd}|${Number(p.amount || 0)}`;
-    paymentKeys.set(key, p);
+    if (!existingPayQueues.has(key)) existingPayQueues.set(key, []);
+    existingPayQueues.get(key).push(p);
   });
 
   const empByStaffId = new Map();
@@ -2215,7 +2248,8 @@ export async function executeSchoolYearExcelMigration({
     const dedupKey = receiptNorm
       ? `rcp:${student.id}|${feeType.id}|${receiptNorm}|${row.amount}`
       : `dt:${student.id}|${feeType.id}|${row.paidDate}|${row.amount}`;
-    const existingPay = paymentKeys.get(dedupKey);
+    const existingQueue = existingPayQueues.get(dedupKey);
+    const existingPay = existingQueue && existingQueue.length > 0 ? existingQueue.shift() : null;
     const paidDt = parseDateValue(row.paidDate) || new Date(`${year}-01-15T12:00:00`);
     const payPayload = {
       studentId: student.id,
@@ -2234,6 +2268,7 @@ export async function executeSchoolYearExcelMigration({
     };
 
     if (existingPay) {
+      unconsumedExistingPayments.delete(existingPay.id);
       if (mode === "merge") {
         ops.push((batch) => {
           batch.update(doc(db, "payments", existingPay.id), {
@@ -2241,13 +2276,15 @@ export async function executeSchoolYearExcelMigration({
             updatedAt: serverTimestamp(),
           });
         });
+        finalPaymentsList.push({ id: existingPay.id, ...payPayload });
         counts.payments.updated += 1;
       } else {
+        finalPaymentsList.push(existingPay);
         counts.payments.skipped += 1;
       }
     } else {
       const ref = doc(collection(db, "payments"));
-      paymentKeys.set(dedupKey, { id: ref.id, ...payPayload });
+      finalPaymentsList.push({ id: ref.id, ...payPayload });
       ops.push((batch) => {
         batch.set(ref, {
           ...payPayload,
@@ -2583,7 +2620,7 @@ export async function executeSchoolYearExcelMigration({
     });
 
     const finalPaidByStudentId = new Map();
-    paymentKeys.forEach((p) => {
+    [...unconsumedExistingPayments.values(), ...finalPaymentsList].forEach((p) => {
       if (!p.studentId) return;
       finalPaidByStudentId.set(p.studentId, (finalPaidByStudentId.get(p.studentId) || 0) + Number(p.amount || 0));
     });

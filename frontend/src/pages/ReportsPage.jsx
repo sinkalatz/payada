@@ -878,43 +878,6 @@ export function Reports({ schoolId, year, profile, availableYears = [], currentS
     }
   }
 
-  function buildPaymentBreakdown(feeRows) {
-    const paymentColumns = feeRows.map((feeRow, index) => ({
-      key: feeRow.feeTypeId || `fee-${index}`,
-      label: feeRow.feeName || `Fee ${index + 1}`,
-    }));
-    const columnTotals = Object.fromEntries(paymentColumns.map((column) => [column.key, 0]));
-    const rowMap = new Map();
-    feeRows.forEach((feeRow, feeIndex) => {
-      const feeKey = feeRow.feeTypeId || `fee-${feeIndex}`;
-      feeRow.payments.forEach((payment) => {
-        const date = payment.date || "-";
-        const receiptNo = payment.receiptNo || "-";
-        const groupKey = `${date}__${receiptNo}`;
-        if (!rowMap.has(groupKey)) {
-          rowMap.set(groupKey, {
-            key: groupKey,
-            rawDate: payment.rawDate,
-            date,
-            receiptNo,
-            amounts: {},
-            total: 0,
-          });
-        }
-        const row = rowMap.get(groupKey);
-        row.amounts[feeKey] = Number(row.amounts[feeKey] || 0) + Number(payment.amount || 0);
-        row.total += Number(payment.amount || 0);
-        columnTotals[feeKey] = Number(columnTotals[feeKey] || 0) + Number(payment.amount || 0);
-      });
-    });
-    const paymentRows = Array.from(rowMap.values()).sort((a, b) => compareDates(b.rawDate, a.rawDate));
-    return {
-      paymentColumns,
-      paymentRows,
-      paymentColumnTotals: columnTotals,
-      paymentGrandTotal: paymentRows.reduce((sum, row) => sum + Number(row.total || 0), 0),
-    };
-  }
 
   function openStudentReport(item) {
     const studentPayments = indexes.paymentsByStudent.get(item.student.id) || [];

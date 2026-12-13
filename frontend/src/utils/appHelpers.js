@@ -1805,12 +1805,28 @@ export function buildPaymentBreakdown(feeRows) {
   }));
   const columnTotals = Object.fromEntries(paymentColumns.map((column) => [column.key, 0]));
   const rowMap = new Map();
+  let autoRowSeq = 0;
   feeRows.forEach((feeRow, feeIndex) => {
     const feeKey = feeRow.feeTypeId || `fee-${feeIndex}`;
     feeRow.payments.forEach((payment) => {
       const date = payment.date || "-";
-      const receiptNo = payment.receiptNo || "-";
-      const groupKey = `${date}__${receiptNo}`;
+      const rawReceipt = String(payment.receiptNo ?? "").trim();
+      const receiptNo = rawReceipt && rawReceipt !== "-" ? rawReceipt : "-";
+      const hasRealReceipt = receiptNo !== "-";
+      let groupKey = "";
+      if (!hasRealReceipt) {
+        autoRowSeq += 1;
+        groupKey = `single__${payment.id || autoRowSeq}`;
+      } else {
+        const baseKey = `${date}__${receiptNo}`;
+        let suffix = 0;
+        let candidateKey = baseKey;
+        while (rowMap.has(candidateKey) && Number(rowMap.get(candidateKey).amounts?.[feeKey] || 0) > 0) {
+          suffix += 1;
+          candidateKey = `${baseKey}__${suffix}`;
+        }
+        groupKey = candidateKey;
+      }
       if (!rowMap.has(groupKey)) {
         rowMap.set(groupKey, {
           key: groupKey,
@@ -2054,13 +2070,40 @@ export function parseImportAmount(value) {
 
 export function parseImportDate(value) {
   if (value === undefined || value === null || value === "") return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
   if (typeof value === "number" && Number.isFinite(value)) {
-    const date = new Date(Math.round((value - 25569) * 86400 * 1000));
-    return Number.isNaN(date.getTime()) ? null : date;
+    const utcDt = new Date(Math.round((value - 25569) * 86400 * 1000));
+    if (Number.isNaN(utcDt.getTime())) return null;
+    return new Date(utcDt.getUTCFullYear(), utcDt.getUTCMonth(), utcDt.getUTCDate(), 12, 0, 0);
   }
   const text = String(value).trim();
-  const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(text) ? new Date(`${text}T12:00:00`) : new Date(text);
-  return Number.isNaN(isoDate.getTime()) ? null : isoDate;
+  if (!text) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    const dt = new Date(`${text}T12:00:00`);
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+  const slashMatch = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/.exec(text);
+  if (slashMatch) {
+    const p1 = Number(slashMatch[1]);
+    const p2 = Number(slashMatch[2]);
+    const rawYear = slashMatch[3];
+    const yyyy = rawYear.length === 2 ? (Number(rawYear) < 70 ? 2000 + Number(rawYear) : 1900 + Number(rawYear)) : Number(rawYear);
+    let month = p2;
+    let day = p1;
+    if (p1 <= 12 && p2 > 12) {
+      month = p1;
+      day = p2;
+    } else if (p1 > 12 && p2 <= 12) {
+      day = p1;
+      month = p2;
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const dt = new Date(yyyy, month - 1, day, 12, 0, 0);
+      return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+  }
+  const fallback = new Date(text);
+  return Number.isNaN(fallback.getTime()) ? null : fallback;
 }
 
 export async function downloadStudentTemplate(feeNames = []) {
