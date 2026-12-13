@@ -23,7 +23,7 @@ import {
   studentPromotionPayload,
 } from "../utils/appHelpers";
 
-const TEMPLATE_VERSION = 2;
+const TEMPLATE_VERSION = 3;
 
 const MONTH_OPTIONS = [
   "January",
@@ -241,8 +241,14 @@ export async function downloadSchoolYearExcelTemplate({
   const targetSchoolId = cleanStr(school?.id);
   if (!targetSchoolId) throw new Error("Select a target school first.");
   const targetYear = Number(year);
+  const currentCalYear = new Date().getFullYear();
   if (!Number.isFinite(targetYear) || targetYear < 2000 || targetYear > 2100) {
     throw new Error("Enter a valid academic year.");
+  }
+  if (targetYear > currentCalYear) {
+    throw new Error(
+      `Cannot generate Excel migration for future academic year ${targetYear} (ahead of ${currentCalYear}). Start from an earlier or current academic year first and move forward.`,
+    );
   }
   if (!includeFees && !includePayroll) {
     throw new Error("Select at least one scope (School Fees or Payroll).");
@@ -255,7 +261,6 @@ export async function downloadSchoolYearExcelTemplate({
   workbook.creator = schoolName;
   workbook.created = new Date();
 
-  const prevYear = targetYear - 1;
   const nextYear = targetYear + 1;
 
   let existingData = {
@@ -265,10 +270,6 @@ export async function downloadSchoolYearExcelTemplate({
     feeTypes: [],
     students: [],
     payments: [],
-    prevClasses: [],
-    prevStudents: [],
-    nextClasses: [],
-    nextStudents: [],
     payrollEmployees: [],
     payrollSettings: [],
     payrollLoans: [],
@@ -284,10 +285,6 @@ export async function downloadSchoolYearExcelTemplate({
       feeTypesSnap,
       studentsSnap,
       paymentsSnap,
-      prevClassesSnap,
-      prevStudentsSnap,
-      nextClassesSnap,
-      nextStudentsSnap,
       employeesSnap,
       payrollSettingsSnap,
       payrollLoansSnap,
@@ -299,10 +296,6 @@ export async function downloadSchoolYearExcelTemplate({
       includeFees ? getDocs(query(collection(db, "feeTypes"), where("schoolId", "==", targetSchoolId), where("year", "==", targetYear))) : Promise.resolve(emptySnap),
       includeFees ? getDocs(query(collection(db, "students"), where("schoolId", "==", targetSchoolId), where("year", "==", targetYear))) : Promise.resolve(emptySnap),
       includeFees ? getDocs(query(collection(db, "payments"), where("schoolId", "==", targetSchoolId), where("year", "==", targetYear))) : Promise.resolve(emptySnap),
-      includeFees ? getDocs(query(collection(db, "classes"), where("schoolId", "==", targetSchoolId), where("year", "==", prevYear))) : Promise.resolve(emptySnap),
-      includeFees ? getDocs(query(collection(db, "students"), where("schoolId", "==", targetSchoolId), where("year", "==", prevYear))) : Promise.resolve(emptySnap),
-      includeFees ? getDocs(query(collection(db, "classes"), where("schoolId", "==", targetSchoolId), where("year", "==", nextYear))) : Promise.resolve(emptySnap),
-      includeFees ? getDocs(query(collection(db, "students"), where("schoolId", "==", targetSchoolId), where("year", "==", nextYear))) : Promise.resolve(emptySnap),
       includePayroll ? getDocs(query(collection(db, "payrollEmployees"), where("schoolId", "==", targetSchoolId))) : Promise.resolve(emptySnap),
       includePayroll ? getDocs(query(collection(db, "payrollSettings"), where("schoolId", "==", targetSchoolId), where("year", "==", targetYear))) : Promise.resolve(emptySnap),
       includePayroll ? getDocs(query(collection(db, "payrollLoans"), where("schoolId", "==", targetSchoolId), where("year", "==", targetYear))) : Promise.resolve(emptySnap),
@@ -316,10 +309,6 @@ export async function downloadSchoolYearExcelTemplate({
       feeTypes: readDocs(feeTypesSnap),
       students: readDocs(studentsSnap),
       payments: readDocs(paymentsSnap),
-      prevClasses: readDocs(prevClassesSnap),
-      prevStudents: readDocs(prevStudentsSnap),
-      nextClasses: readDocs(nextClassesSnap),
-      nextStudents: readDocs(nextStudentsSnap),
       payrollEmployees: readDocs(employeesSnap),
       payrollSettings: readDocs(payrollSettingsSnap).filter((item) => item.itemType !== "print_layout"),
       payrollLoans: readDocs(payrollLoansSnap),
@@ -350,7 +339,7 @@ export async function downloadSchoolYearExcelTemplate({
     { field: "Rule 3 - Blank Sheets", value: "Leave any worksheet empty (header row only) if you do not want to import records for that section." },
     { field: "Rule 4 - Automatic Linking", value: "Classes, Fee Names, Fee Structures, Students, and Employees are automatically linked by name/ID and stamped with your selected School ID & Academic Year on upload." },
     { field: "Rule 5 - Date Format", value: "Enter dates using YYYY-MM-DD (for example: 2026-02-15)." },
-    { field: "Rule 6 - Student Promotion & Fees", value: `Use "Promoted From Previous Year" (Yes/No), "Previous Year", and "Previous Class" to mark students promoted from ${prevYear}. When uploading, the system evaluates each student's payments against required class fees and offers to promote fee-cleared students to ${nextYear} ("Promote To Class (Next Year)").` },
+    { field: "Rule 6 - Single-Year Workbook & Auto Fee Status", value: `Each Excel workbook holds data for ONE academic year only (${targetYear}). Always start migrating from the earliest/previous year first (never a future year ahead). Do not add Previous Year, Required Fees, Total Paid, or Fee Status columns—on upload, the system automatically computes each student's Fee Status by comparing Payments against Fee_Structure for ${targetYear} and offers to promote fee-cleared students to ${nextYear}.` },
   ];
   instructionRows.forEach((item) => infoSheet.addRow(item));
 
@@ -440,86 +429,14 @@ export async function downloadSchoolYearExcelTemplate({
       { header: "Guardian Name", key: "guardianName", width: 24 },
       { header: "Phone", key: "phone", width: 18 },
       { header: "Status", key: "status", width: 14 },
-      { header: "Promoted From Previous Year", key: "promotedFromPreviousYear", width: 26 },
-      { header: "Previous Year", key: "previousYear", width: 15 },
-      { header: "Previous Class", key: "previousClass", width: 18 },
-      { header: "Required Fees", key: "requiredFees", width: 16, numFmt: "#,##0" },
-      { header: "Total Paid", key: "totalPaid", width: 16, numFmt: "#,##0" },
-      { header: "Fee Status", key: "feeStatus", width: 18 },
-      { header: "Promoted To Next Year", key: "promotedToNextYear", width: 22 },
-      { header: "Promote To Class (Next Year)", key: "promoteToClass", width: 26 },
     ];
     const studentSheet = workbook.addWorksheet("Students");
     styleWorksheetHeader(studentSheet, studentCols);
-    const prevClassById = new Map(existingData.prevClasses.map((c) => [c.id, c]));
-    const prevStudentById = new Map(existingData.prevStudents.map((s) => [s.id, s]));
-    const nextClassById = new Map(existingData.nextClasses.map((c) => [c.id, c]));
-    const nextStudentByPromotedFromId = new Map();
-    existingData.nextStudents.forEach((ns) => {
-      if (ns.promotedFromStudentId) nextStudentByPromotedFromId.set(ns.promotedFromStudentId, ns);
-    });
-    const orderedExistingClasses = [...existingData.classes].sort(
-      (a, b) => classOrderValue(a) - classOrderValue(b) || String(a.name || "").localeCompare(String(b.name || "")),
-    );
-    const feeTypesByClassKey = new Map();
-    existingData.feeTypes.forEach((ft) => {
-      const clsKey = normKey(classById.get(ft.classId)?.name || ft.className);
-      if (clsKey) {
-        if (!feeTypesByClassKey.has(clsKey)) feeTypesByClassKey.set(clsKey, []);
-        feeTypesByClassKey.get(clsKey).push(ft);
-      }
-      if (ft.classId) {
-        if (!feeTypesByClassKey.has(ft.classId)) feeTypesByClassKey.set(ft.classId, []);
-        feeTypesByClassKey.get(ft.classId).push(ft);
-      }
-    });
-    const paidTotalByStudentId = new Map();
-    existingData.payments.forEach((p) => {
-      if (!p.studentId) return;
-      paidTotalByStudentId.set(p.studentId, (paidTotalByStudentId.get(p.studentId) || 0) + Number(p.amount || 0));
-    });
-
     const studentRows =
       mode === "existing"
         ? existingData.students.map((st) => {
             const cls = classById.get(st.classId);
             const clsName = cls?.name || st.className || "";
-            const prevStudent = st.promotedFromStudentId ? prevStudentById.get(st.promotedFromStudentId) : null;
-            const wasPromotedFromPrior = Boolean(st.promotedFromStudentId || Number(st.promotedFromYear || 0) > 0 || prevStudent);
-            const priorYearVal = Number(st.promotedFromYear || 0) > 0
-              ? Number(st.promotedFromYear)
-              : (prevStudent ? Number(prevStudent.year || prevYear) : "");
-            const priorClassVal = cleanStr(st.promotedFromClassName)
-              || (prevStudent ? (prevClassById.get(prevStudent.classId)?.name || prevStudent.className || "") : "");
-
-            const rawClassFees = feeTypesByClassKey.get(normKey(clsName)) || feeTypesByClassKey.get(st.classId) || [];
-            const assignedSet = Array.isArray(st.assignedFeeTypeIds) ? new Set(st.assignedFeeTypeIds) : null;
-            const applicableFees = rawClassFees
-              .filter((ft) => !assignedSet || assignedSet.has(ft.id))
-              .map((ft) => ({ ...ft, amount: feeAmountForStudent(ft, st) }))
-              .filter((ft) => Number(ft.amount || 0) > 0);
-            const requiredFees = applicableFees.reduce((sum, ft) => sum + Number(ft.amount || 0), 0);
-            const totalPaid = paidTotalByStudentId.get(st.id) || 0;
-            const promotedNextStudent = nextStudentByPromotedFromId.get(st.id) || null;
-            const isFeeCleared = requiredFees > 0 && totalPaid >= requiredFees;
-            const feeStatusLabel = promotedNextStudent && isFeeCleared
-              ? "Paid & Promoted"
-              : isFeeCleared
-                ? "Paid"
-                : totalPaid > 0
-                  ? "Partial"
-                  : requiredFees > 0
-                    ? "Unpaid"
-                    : "No Fees";
-
-            const curIdx = orderedExistingClasses.findIndex((c) => c.id === st.classId || normKey(c.name) === normKey(clsName));
-            const suggestedNext = curIdx >= 0 && curIdx + 1 < orderedExistingClasses.length
-              ? orderedExistingClasses[curIdx + 1].name
-              : "";
-            const nextClassActual = promotedNextStudent
-              ? (nextClassById.get(promotedNextStudent.classId)?.name || "")
-              : (isFeeCleared ? suggestedNext : "");
-
             return {
               fullName: st.fullName || "",
               sex: st.sex || "",
@@ -530,14 +447,6 @@ export async function downloadSchoolYearExcelTemplate({
               guardianName: st.guardianName || "",
               phone: st.phone || "",
               status: st.status === "inactive" ? "inactive" : "active",
-              promotedFromPreviousYear: wasPromotedFromPrior ? "Yes" : "No",
-              previousYear: priorYearVal,
-              previousClass: priorClassVal,
-              requiredFees,
-              totalPaid,
-              feeStatus: feeStatusLabel,
-              promotedToNextYear: promotedNextStudent ? "Yes" : "No",
-              promoteToClass: nextClassActual,
             };
           })
         : [
@@ -551,14 +460,6 @@ export async function downloadSchoolYearExcelTemplate({
               guardianName: "Juma Hassan",
               phone: "0712000000",
               status: "active",
-              promotedFromPreviousYear: "Yes",
-              previousYear: prevYear,
-              previousClass: "Pre-Form I",
-              requiredFees: 600000,
-              totalPaid: 300000,
-              feeStatus: "Partial",
-              promotedToNextYear: "No",
-              promoteToClass: "Form II",
             },
           ];
     addStyledRows(studentSheet, studentRows, studentCols);
@@ -890,6 +791,16 @@ function sheetToAoa(workbook, sheetName) {
 
 export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, targetYear }) {
   if (!file) throw new Error("Choose an Excel (.xlsx or .xls) file first.");
+  const resolvedTargetYear = Number(targetYear);
+  const currentCalYear = new Date().getFullYear();
+  if (!Number.isFinite(resolvedTargetYear) || resolvedTargetYear < 2000 || resolvedTargetYear > 2100) {
+    throw new Error("Enter a valid target academic year before uploading.");
+  }
+  if (resolvedTargetYear > currentCalYear) {
+    throw new Error(
+      `Cannot migrate academic year ${resolvedTargetYear} ahead of ${currentCalYear}. Migrations must start from an earlier/previous year first and move forward.`,
+    );
+  }
   if (file.size > 15 * 1024 * 1024) {
     throw new Error("Excel migration workbook exceeds the 15MB size limit.");
   }
@@ -1014,20 +925,6 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
           return;
         }
         const admissionNumber = cleanStr(cellByAliases(row, hm, ["Admission No", "Prem", "ID", "Admission Number"]));
-        const rawPrevYear = Number(cellByAliases(row, hm, ["Previous Year", "Promoted From Year", "From Year", "Prior Year"]) || 0);
-        const promotedFromClassName = cleanStr(cellByAliases(row, hm, ["Previous Class", "Promoted From Class", "From Class", "Prior Class"]));
-        const explicitPromotedFlag = parseBool(
-          cellByAliases(row, hm, ["Promoted From Previous Year", "Promoted From Prior Year", "Promoted From Last Year", "Promoted From Previous", "Is Promoted", "Promoted"]),
-          false,
-        );
-        const promotedFromPreviousYear = explicitPromotedFlag || rawPrevYear > 0 || Boolean(promotedFromClassName);
-        const promotedFromYear = rawPrevYear > 0
-          ? rawPrevYear
-          : (promotedFromPreviousYear && Number(targetYear) > 2000 ? Number(targetYear) - 1 : 0);
-        const promoteToClassName = cleanStr(
-          cellByAliases(row, hm, ["Promote To Class (Next Year)", "Promote To Class", "Next Class (Promote To)", "Next Class", "Target Class"]),
-        );
-        const promotedToNextYearHint = parseBool(cellByAliases(row, hm, ["Promoted To Next Year", "Already Promoted"]), false);
         const rowKey = `st_${idx}_${normHeaderKey(admissionNumber || fullName) || idx}`;
 
         parsedSheets.students.push({
@@ -1041,11 +938,6 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
           guardianName: capitalizeWords(cellByAliases(row, hm, ["Guardian Name", "Guardian"])),
           phone: cleanStr(cellByAliases(row, hm, ["Phone", "Contact"])),
           status: normKey(cellByAliases(row, hm, ["Status"])) === "inactive" ? "inactive" : "active",
-          promotedFromPreviousYear,
-          promotedFromYear,
-          promotedFromClassName,
-          promoteToClassName,
-          promotedToNextYearHint,
         });
       });
       if (invalidStudentRows > 0) {
@@ -1278,12 +1170,11 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
     );
   }
 
-  // Evaluate required fees & promotion status for uploaded students
+  // Evaluate required fees (Fee_Structure + DB feeTypes) vs paid amounts (Payments + DB payments)
   let feeAndPromotionAnalysis = null;
   const resolvedYearNum = Number(targetYear || meta.year || new Date().getFullYear());
-  if (targetSchoolId && Number.isFinite(resolvedYearNum) && parsedSheets.students.length > 0) {
+  if (targetSchoolId && Number.isFinite(resolvedYearNum) && (parsedSheets.students.length > 0 || parsedSheets.payments.length > 0)) {
     try {
-      const prevYearNum = resolvedYearNum - 1;
       const nextYearNum = resolvedYearNum + 1;
       const [
         classesSnap,
@@ -1291,20 +1182,18 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
         feeTypesSnap,
         studentsSnap,
         paymentsSnap,
-        prevClassesSnap,
-        prevStudentsSnap,
         nextClassesSnap,
         nextStudentsSnap,
+        schoolDocSnap,
       ] = await Promise.all([
         getDocs(query(collection(db, "classes"), where("schoolId", "==", targetSchoolId), where("year", "==", resolvedYearNum))),
         getDocs(query(collection(db, "feeNames"), where("schoolId", "==", targetSchoolId), where("year", "==", resolvedYearNum))),
         getDocs(query(collection(db, "feeTypes"), where("schoolId", "==", targetSchoolId), where("year", "==", resolvedYearNum))),
         getDocs(query(collection(db, "students"), where("schoolId", "==", targetSchoolId), where("year", "==", resolvedYearNum))),
         getDocs(query(collection(db, "payments"), where("schoolId", "==", targetSchoolId), where("year", "==", resolvedYearNum))),
-        getDocs(query(collection(db, "classes"), where("schoolId", "==", targetSchoolId), where("year", "==", prevYearNum))),
-        getDocs(query(collection(db, "students"), where("schoolId", "==", targetSchoolId), where("year", "==", prevYearNum))),
         getDocs(query(collection(db, "classes"), where("schoolId", "==", targetSchoolId), where("year", "==", nextYearNum))),
         getDocs(query(collection(db, "students"), where("schoolId", "==", targetSchoolId), where("year", "==", nextYearNum))),
+        getDoc(doc(db, "schools", targetSchoolId)).catch(() => null),
       ]);
       const toList = (snap) => snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       const dbClasses = toList(classesSnap);
@@ -1312,10 +1201,20 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
       const dbFeeTypes = toList(feeTypesSnap);
       const dbStudents = toList(studentsSnap);
       const dbPayments = toList(paymentsSnap);
-      const prevClasses = toList(prevClassesSnap);
-      const prevStudents = toList(prevStudentsSnap);
       const nextClasses = toList(nextClassesSnap);
       const nextStudents = toList(nextStudentsSnap);
+      const schoolYears = Array.isArray(schoolDocSnap?.data?.()?.academicYears)
+        ? schoolDocSnap.data().academicYears.map(Number).filter((y) => Number.isFinite(y) && y > resolvedYearNum)
+        : [];
+      if (nextStudents.length > 0 && !schoolYears.includes(nextYearNum)) {
+        schoolYears.push(nextYearNum);
+      }
+      if (schoolYears.length > 0) {
+        const sortedLater = Array.from(new Set(schoolYears)).sort((a, b) => a - b);
+        warnings.push(
+          `Chronological Order Notice: This school already has records in later academic year(s) (${sortedLater.join(", ")}). Start migrating from the earliest/previous year first and move forward so promotions link cleanly.`,
+        );
+      }
 
       // Build simulated classes (DB + incoming)
       const simClassByKey = new Map();
@@ -1349,7 +1248,7 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
       const dbClassById = new Map(dbClasses.map((c) => [c.id, c]));
       const dbFeeNameById = new Map(dbFeeNames.map((f) => [f.id, f]));
 
-      // Build simulated feeTypes per class (keyed by classKey|feeNameKey)
+      // Build simulated feeTypes strictly from Fee_Structure + existing DB feeTypes for this year
       const simFeesByClassAndName = new Map();
       const simFeesByClassKey = new Map();
       const setSimFee = (className, feeName, amount, extra = {}) => {
@@ -1381,7 +1280,7 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
         simFeesByClassKey.get(item.classKey).push(item);
       });
 
-      // Indexes for existing targetYear, prevYear, and nextYear students
+      // Indexes for existing targetYear and nextYear students
       const dbStudentByAdm = new Map();
       const dbStudentByNameClass = new Map();
       const dbStudentByName = new Map();
@@ -1391,17 +1290,6 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
         const clsName = dbClassById.get(s.classId)?.name || s.className || "";
         dbStudentByNameClass.set(`${normKey(s.fullName)}|${normKey(clsName)}`, s);
         if (!dbStudentByName.has(normKey(s.fullName))) dbStudentByName.set(normKey(s.fullName), s);
-      });
-
-      const prevClassById = new Map(prevClasses.map((c) => [c.id, c]));
-      const prevStudentById = new Map();
-      const prevStudentByAdm = new Map();
-      const prevStudentByName = new Map();
-      prevStudents.forEach((s) => {
-        prevStudentById.set(s.id, s);
-        const adm = cleanStr(s.admissionNumber);
-        if (adm && adm !== "0") prevStudentByAdm.set(normKey(adm), s);
-        if (!prevStudentByName.has(normKey(s.fullName))) prevStudentByName.set(normKey(s.fullName), s);
       });
 
       const nextPromotedFromIdSet = new Set();
@@ -1416,210 +1304,215 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
         (a, b) => classOrderValue(a) - classOrderValue(b) || String(a.name || "").localeCompare(String(b.name || "")),
       );
 
-      // Deduplicated payments per student
-      const dbFeeTypeById = new Map(dbFeeTypes.map((ft) => [ft.id, ft]));
-      const incomingPayByStudentKey = new Map();
-      const pushIncomingPay = (key, p) => {
-        if (!key) return;
-        if (!incomingPayByStudentKey.has(key)) incomingPayByStudentKey.set(key, []);
-        incomingPayByStudentKey.get(key).push(p);
-      };
-      parsedSheets.payments.forEach((p) => {
-        const adm = p.admissionNumber && p.admissionNumber !== "0" ? `adm:${normKey(p.admissionNumber)}` : "";
-        if (adm) pushIncomingPay(adm, p);
-        if (p.studentName && p.className) pushIncomingPay(`nc:${normKey(p.studentName)}|${normKey(p.className)}`, p);
-        if (p.studentName) pushIncomingPay(`n:${normKey(p.studentName)}`, p);
-      });
-
-      const dbPaymentsByStudentId = new Map();
-      dbPayments.forEach((p) => {
-        if (!p.studentId) return;
-        if (!dbPaymentsByStudentId.has(p.studentId)) dbPaymentsByStudentId.set(p.studentId, []);
-        dbPaymentsByStudentId.get(p.studentId).push(p);
-      });
-
-      const studentAssessments = [];
-      let clearedCount = 0;
-      let partialOrUnpaidCount = 0;
-      let noFeeConfigCount = 0;
-      let promotedFromPriorCount = 0;
-      let alreadyPromotedCount = 0;
-      let eligibleToPromoteCount = 0;
-
-      parsedSheets.students.forEach((row) => {
-        const admKey = row.admissionNumber && row.admissionNumber !== "0" ? normKey(row.admissionNumber) : "";
-        const clsKey = normKey(row.className);
-        const nameClsKey = `${normKey(row.fullName)}|${clsKey}`;
-        const existingStudent =
-          (admKey && dbStudentByAdm.get(admKey))
-          || dbStudentByNameClass.get(nameClsKey)
-          || null;
-
-        const simCls = simClassByKey.get(clsKey);
-        const rawClassFees = [...(simFeesByClassKey.get(clsKey) || [])];
-
-        // Deduplicate & total payments (existing DB + incoming Excel)
-        const matchedIncoming =
-          (admKey && incomingPayByStudentKey.get(`adm:${admKey}`))
-          || incomingPayByStudentKey.get(`nc:${nameClsKey}`)
-          || incomingPayByStudentKey.get(`n:${normKey(row.fullName)}`)
-          || [];
-
-        // If a payment in Excel references a fee not in Fee_Structure/DB, execute() creates it using payment amount
-        matchedIncoming.forEach((p) => {
-          const fk = normKey(p.feeTypeName);
-          if (fk && !simFeesByClassAndName.has(`${clsKey}|${fk}`)) {
-            rawClassFees.push({ classKey: clsKey, name: p.feeTypeName, amount: Number(p.amount || 0), _fromPaymentOnly: true });
+      // Build student evaluation list: uploaded Students sheet, or DB students referenced in Payments sheet
+      const evalStudents = [...parsedSheets.students];
+      if (evalStudents.length === 0 && parsedSheets.payments.length > 0) {
+        const seenDbIds = new Set();
+        parsedSheets.payments.forEach((p) => {
+          const adm = p.admissionNumber && p.admissionNumber !== "0" ? normKey(p.admissionNumber) : "";
+          const matchedDb =
+            (adm && dbStudentByAdm.get(adm))
+            || (p.studentName && p.className && dbStudentByNameClass.get(`${normKey(p.studentName)}|${normKey(p.className)}`))
+            || (p.studentName && dbStudentByName.get(normKey(p.studentName)))
+            || null;
+          if (matchedDb && !seenDbIds.has(matchedDb.id)) {
+            seenDbIds.add(matchedDb.id);
+            const clsName = dbClassById.get(matchedDb.classId)?.name || matchedDb.className || p.className || "Unassigned";
+            ensureSimClass(clsName);
+            evalStudents.push({
+              rowKey: `db_${matchedDb.id}`,
+              fullName: matchedDb.fullName || p.studentName,
+              sex: matchedDb.sex || "",
+              admissionNumber: matchedDb.admissionNumber || "",
+              className: clsName,
+              stream: matchedDb.stream || "A",
+              routeName: matchedDb.routeName || "",
+              guardianName: matchedDb.guardianName || "",
+              phone: matchedDb.phone || "",
+              status: matchedDb.status === "inactive" ? "inactive" : "active",
+            });
           }
         });
+      }
 
-        const assignedSet = Array.isArray(existingStudent?.assignedFeeTypeIds)
-          ? new Set(existingStudent.assignedFeeTypeIds)
-          : null;
-        const applicableFees = rawClassFees
-          .filter((ft) => !assignedSet || (ft.id && assignedSet.has(ft.id)))
-          .map((ft) => ({
-            ...ft,
-            amount: existingStudent && ft.id ? feeAmountForStudent(ft, existingStudent) : Number(ft.amount || 0),
-          }))
-          .filter((ft) => Number(ft.amount || 0) > 0);
-
-        const requiredFee = applicableFees.reduce((sum, ft) => sum + Number(ft.amount || 0), 0);
-
-        const dedupedPayMap = new Map();
-        const existingPays = existingStudent ? (dbPaymentsByStudentId.get(existingStudent.id) || []) : [];
-        existingPays.forEach((p) => {
-          const ft = dbFeeTypeById.get(p.feeTypeId);
-          const fnKey = normKey(p.feeTypeName || dbFeeNameById.get(ft?.feeNameId)?.name || ft?.name || "");
-          const ymd = formatDateYmd(p.paidAt || p.createdAt);
-          const receipt = normKey(p.receiptNo);
-          const sig = receipt
-            ? `rcp:${fnKey}|${receipt}|${Number(p.amount || 0)}`
-            : `dt:${fnKey}|${ymd}|${Number(p.amount || 0)}`;
-          dedupedPayMap.set(sig, Number(p.amount || 0));
-        });
-        matchedIncoming.forEach((p) => {
-          const fnKey = normKey(p.feeTypeName);
-          const receipt = normKey(p.receiptNo);
-          const sig = receipt
-            ? `rcp:${fnKey}|${receipt}|${Number(p.amount || 0)}`
-            : `dt:${fnKey}|${p.paidDate}|${Number(p.amount || 0)}`;
-          dedupedPayMap.set(sig, Number(p.amount || 0));
+      if (evalStudents.length > 0) {
+        // Match each incoming payment deterministically to its student (same order as executeSchoolYearExcelMigration)
+        const evalByAdm = new Map();
+        const evalByNameClass = new Map();
+        const evalByName = new Map();
+        evalStudents.forEach((row) => {
+          const adm = row.admissionNumber && row.admissionNumber !== "0" ? normKey(row.admissionNumber) : "";
+          if (adm && !evalByAdm.has(adm)) evalByAdm.set(adm, row.rowKey);
+          const nc = `${normKey(row.fullName)}|${normKey(row.className)}`;
+          if (!evalByNameClass.has(nc)) evalByNameClass.set(nc, row.rowKey);
+          const n = normKey(row.fullName);
+          if (n && !evalByName.has(n)) evalByName.set(n, row.rowKey);
         });
 
-        const totalPaid = Array.from(dedupedPayMap.values()).reduce((sum, amt) => sum + amt, 0);
-        const balance = Math.max(requiredFee - totalPaid, 0);
-        const hasConfiguredFees = applicableFees.length > 0 && requiredFee > 0;
-        const feeCompleted = hasConfiguredFees && balance <= 0;
+        const incomingPaymentsByRowKey = new Map();
+        parsedSheets.payments.forEach((p) => {
+          const adm = p.admissionNumber && p.admissionNumber !== "0" ? normKey(p.admissionNumber) : "";
+          let matchedRowKey = (adm && evalByAdm.get(adm)) || "";
+          if (!matchedRowKey && p.studentName && p.className) {
+            matchedRowKey = evalByNameClass.get(`${normKey(p.studentName)}|${normKey(p.className)}`) || "";
+          }
+          if (!matchedRowKey && p.studentName) {
+            matchedRowKey = evalByName.get(normKey(p.studentName)) || "";
+          }
+          if (!matchedRowKey) return;
+          if (!incomingPaymentsByRowKey.has(matchedRowKey)) incomingPaymentsByRowKey.set(matchedRowKey, []);
+          incomingPaymentsByRowKey.get(matchedRowKey).push(p);
+        });
 
-        // Prior year promotion provenance (either explicitly marked in Excel OR matched in prevYear/DB)
-        const matchedPrevStudent =
-          (existingStudent?.promotedFromStudentId && prevStudentById.get(existingStudent.promotedFromStudentId))
-          || (admKey && prevStudentByAdm.get(admKey))
-          || prevStudentByName.get(normKey(row.fullName))
-          || null;
-        const promotedFromPrior = Boolean(
-          row.promotedFromPreviousYear
-          || existingStudent?.promotedFromStudentId
-          || Number(existingStudent?.promotedFromYear || 0) > 0
-          || matchedPrevStudent,
+        const dbFeeTypeById = new Map(dbFeeTypes.map((ft) => [ft.id, ft]));
+        const dbPaymentsByStudentId = new Map();
+        dbPayments.forEach((p) => {
+          if (!p.studentId) return;
+          if (!dbPaymentsByStudentId.has(p.studentId)) dbPaymentsByStudentId.set(p.studentId, []);
+          dbPaymentsByStudentId.get(p.studentId).push(p);
+        });
+
+        const studentAssessments = [];
+        let clearedCount = 0;
+        let partialOrUnpaidCount = 0;
+        let noFeeConfigCount = 0;
+        let alreadyPromotedCount = 0;
+        let eligibleToPromoteCount = 0;
+
+        evalStudents.forEach((row) => {
+          const admKey = row.admissionNumber && row.admissionNumber !== "0" ? normKey(row.admissionNumber) : "";
+          const clsKey = normKey(row.className);
+          const nameClsKey = `${normKey(row.fullName)}|${clsKey}`;
+          const existingStudent =
+            (admKey && dbStudentByAdm.get(admKey))
+            || dbStudentByNameClass.get(nameClsKey)
+            || null;
+
+          const simCls = simClassByKey.get(clsKey);
+          const rawClassFees = [...(simFeesByClassKey.get(clsKey) || [])];
+
+          const assignedSet = Array.isArray(existingStudent?.assignedFeeTypeIds)
+            ? new Set(existingStudent.assignedFeeTypeIds)
+            : null;
+          const applicableFees = rawClassFees
+            .filter((ft) => !assignedSet || !ft.id || assignedSet.has(ft.id))
+            .map((ft) => ({
+              ...ft,
+              amount: existingStudent && ft.id ? feeAmountForStudent(ft, existingStudent) : Number(ft.amount || 0),
+            }))
+            .filter((ft) => Number(ft.amount || 0) > 0);
+
+          const requiredFee = applicableFees.reduce((sum, ft) => sum + Number(ft.amount || 0), 0);
+
+          const matchedIncoming = incomingPaymentsByRowKey.get(row.rowKey) || [];
+          const dedupedPayMap = new Map();
+          const existingPays = existingStudent ? (dbPaymentsByStudentId.get(existingStudent.id) || []) : [];
+          existingPays.forEach((p) => {
+            const ft = dbFeeTypeById.get(p.feeTypeId);
+            const fnKey = normKey(p.feeTypeName || dbFeeNameById.get(ft?.feeNameId)?.name || ft?.name || "");
+            const ymd = formatDateYmd(p.paidAt || p.createdAt);
+            const receipt = normKey(p.receiptNo);
+            const sig = receipt
+              ? `rcp:${fnKey}|${receipt}|${Number(p.amount || 0)}`
+              : `dt:${fnKey}|${ymd}|${Number(p.amount || 0)}`;
+            dedupedPayMap.set(sig, Number(p.amount || 0));
+          });
+          matchedIncoming.forEach((p) => {
+            const fnKey = normKey(p.feeTypeName);
+            const receipt = normKey(p.receiptNo);
+            const sig = receipt
+              ? `rcp:${fnKey}|${receipt}|${Number(p.amount || 0)}`
+              : `dt:${fnKey}|${p.paidDate}|${Number(p.amount || 0)}`;
+            dedupedPayMap.set(sig, Number(p.amount || 0));
+          });
+
+          const totalPaid = Array.from(dedupedPayMap.values()).reduce((sum, amt) => sum + amt, 0);
+          const balance = Math.max(requiredFee - totalPaid, 0);
+          const hasConfiguredFees = applicableFees.length > 0 && requiredFee > 0;
+          const feeCompleted = hasConfiguredFees && balance <= 0;
+
+          // Next year already-promoted check
+          const alreadyInNextViaId = Boolean(existingStudent && nextPromotedFromIdSet.has(existingStudent.id));
+          const alreadyInNextViaAdm = Boolean(admKey && nextStudentByAdm.has(admKey));
+          const alreadyPromotedToNext = alreadyInNextViaId || alreadyInNextViaAdm;
+          const nextStudentMatch = (existingStudent && nextStudents.find((ns) => ns.promotedFromStudentId === existingStudent.id))
+            || (admKey ? nextStudentByAdm.get(admKey) : null);
+          const actualNextClassName = nextStudentMatch ? (nextClassById.get(nextStudentMatch.classId)?.name || "") : "";
+
+          // Suggest next class name automatically from class order
+          const currentOrder = simCls ? classOrderValue(simCls) : Number.MAX_SAFE_INTEGER;
+          const curSimIdx = simOrderedClasses.findIndex((c) => normKey(c.name) === clsKey);
+          const nextFromNextYear = currentOrder !== Number.MAX_SAFE_INTEGER
+            ? orderedNextClasses.find((c) => classOrderValue(c) > currentOrder)
+            : null;
+          const nextFromSim = curSimIdx >= 0 && curSimIdx + 1 < simOrderedClasses.length
+            ? simOrderedClasses[curSimIdx + 1]
+            : null;
+          const suggestedNextClassName =
+            actualNextClassName
+            || nextFromNextYear?.name
+            || nextFromSim?.name
+            || "";
+
+          const feeStatus = !hasConfiguredFees
+            ? "No Fees Configured"
+            : feeCompleted && alreadyPromotedToNext
+              ? "Paid & Promoted"
+              : feeCompleted
+                ? "Paid (Cleared)"
+                : totalPaid > 0
+                  ? "Partial"
+                  : "Unpaid";
+
+          const isActive = row.status !== "inactive";
+          const eligibleForPromotion = isActive && feeCompleted && !alreadyPromotedToNext;
+
+          if (!hasConfiguredFees) noFeeConfigCount += 1;
+          else if (feeCompleted) clearedCount += 1;
+          else partialOrUnpaidCount += 1;
+
+          if (alreadyPromotedToNext) alreadyPromotedCount += 1;
+          if (eligibleForPromotion) eligibleToPromoteCount += 1;
+
+          studentAssessments.push({
+            rowKey: row.rowKey,
+            fullName: row.fullName,
+            admissionNumber: row.admissionNumber,
+            className: row.className,
+            stream: row.stream,
+            status: row.status,
+            requiredFee,
+            totalPaid,
+            balance,
+            feeStatus,
+            feeCompleted,
+            alreadyPromotedToNext,
+            actualNextClassName,
+            eligibleForPromotion,
+            suggestedNextClassName,
+          });
+        });
+
+        const classNameChoices = Array.from(
+          new Set([
+            ...orderedNextClasses.map((c) => c.name).filter(Boolean),
+            ...simOrderedClasses.map((c) => c.name).filter(Boolean),
+          ]),
         );
-        const resolvedPriorYear = row.promotedFromYear
-          || Number(existingStudent?.promotedFromYear || 0)
-          || (matchedPrevStudent ? Number(matchedPrevStudent.year || prevYearNum) : (promotedFromPrior ? prevYearNum : 0));
-        const resolvedPriorClassName = row.promotedFromClassName
-          || cleanStr(existingStudent?.promotedFromClassName)
-          || (matchedPrevStudent ? (prevClassById.get(matchedPrevStudent.classId)?.name || matchedPrevStudent.className || "") : "");
 
-        // Next year already-promoted check
-        const alreadyInNextViaId = Boolean(existingStudent && nextPromotedFromIdSet.has(existingStudent.id));
-        const alreadyInNextViaAdm = Boolean(admKey && nextStudentByAdm.has(admKey));
-        const alreadyPromotedToNext = alreadyInNextViaId || alreadyInNextViaAdm;
-        const nextStudentMatch = (existingStudent && nextStudents.find((ns) => ns.promotedFromStudentId === existingStudent.id))
-          || (admKey ? nextStudentByAdm.get(admKey) : null);
-        const actualNextClassName = nextStudentMatch ? (nextClassById.get(nextStudentMatch.classId)?.name || "") : "";
-
-        // Suggest next class name
-        const currentOrder = simCls ? classOrderValue(simCls) : Number.MAX_SAFE_INTEGER;
-        const curSimIdx = simOrderedClasses.findIndex((c) => normKey(c.name) === clsKey);
-        const nextFromNextYear = currentOrder !== Number.MAX_SAFE_INTEGER
-          ? orderedNextClasses.find((c) => classOrderValue(c) > currentOrder)
-          : null;
-        const nextFromSim = curSimIdx >= 0 && curSimIdx + 1 < simOrderedClasses.length
-          ? simOrderedClasses[curSimIdx + 1]
-          : null;
-        const suggestedNextClassName =
-          row.promoteToClassName
-          || actualNextClassName
-          || nextFromNextYear?.name
-          || nextFromSim?.name
-          || "";
-
-        const feeStatus = !hasConfiguredFees
-          ? "No Fees Configured"
-          : feeCompleted && alreadyPromotedToNext
-            ? "Paid & Promoted"
-            : feeCompleted
-              ? "Paid (Cleared)"
-              : totalPaid > 0
-                ? "Partial"
-                : "Unpaid";
-
-        const isActive = row.status !== "inactive";
-        const eligibleForPromotion = isActive && feeCompleted && !alreadyPromotedToNext;
-
-        if (!hasConfiguredFees) noFeeConfigCount += 1;
-        else if (feeCompleted) clearedCount += 1;
-        else partialOrUnpaidCount += 1;
-
-        if (promotedFromPrior) promotedFromPriorCount += 1;
-        if (alreadyPromotedToNext) alreadyPromotedCount += 1;
-        if (eligibleForPromotion) eligibleToPromoteCount += 1;
-
-        studentAssessments.push({
-          rowKey: row.rowKey,
-          fullName: row.fullName,
-          admissionNumber: row.admissionNumber,
-          className: row.className,
-          stream: row.stream,
-          status: row.status,
-          requiredFee,
-          totalPaid,
-          balance,
-          feeStatus,
-          feeCompleted,
-          promotedFromPrior,
-          promotedFromYear: resolvedPriorYear || null,
-          promotedFromClassName: resolvedPriorClassName,
-          matchedPrevStudentId: matchedPrevStudent?.id || existingStudent?.promotedFromStudentId || "",
-          alreadyPromotedToNext,
-          actualNextClassName,
-          eligibleForPromotion,
-          suggestedNextClassName,
-        });
-      });
-
-      const classNameChoices = Array.from(
-        new Set([
-          ...orderedNextClasses.map((c) => c.name).filter(Boolean),
-          ...simOrderedClasses.map((c) => c.name).filter(Boolean),
-        ]),
-      );
-
-      feeAndPromotionAnalysis = {
-        targetYear: resolvedYearNum,
-        prevYear: prevYearNum,
-        nextYear: nextYearNum,
-        totalStudentsEvaluated: studentAssessments.length,
-        clearedCount,
-        partialOrUnpaidCount,
-        noFeeConfigCount,
-        promotedFromPriorCount,
-        alreadyPromotedCount,
-        eligibleToPromoteCount,
-        classNameChoices,
-        studentAssessments,
-      };
+        feeAndPromotionAnalysis = {
+          targetYear: resolvedYearNum,
+          nextYear: nextYearNum,
+          totalStudentsEvaluated: studentAssessments.length,
+          clearedCount,
+          partialOrUnpaidCount,
+          noFeeConfigCount,
+          alreadyPromotedCount,
+          eligibleToPromoteCount,
+          classNameChoices,
+          studentAssessments,
+        };
+      }
     } catch {
       feeAndPromotionAnalysis = null;
     }
@@ -1686,12 +1579,17 @@ export async function executeSchoolYearExcelMigration({
   if (!preview?.parsedSheets) throw new Error("Inspect an Excel workbook before importing.");
   const schoolId = cleanStr(targetSchoolId);
   const year = Number(targetYear);
+  const currentCalYear = new Date().getFullYear();
   if (!schoolId) throw new Error("Select a target school first.");
   if (!Number.isFinite(year) || year < 2000 || year > 2100) {
     throw new Error("Enter a valid target academic year.");
   }
+  if (year > currentCalYear) {
+    throw new Error(
+      `Cannot import Excel migration for future academic year ${year} (ahead of ${currentCalYear}). Start from an earlier/previous academic year first and move forward.`,
+    );
+  }
 
-  const prevYear = year - 1;
   const nextYear = year + 1;
   const shouldPromoteCleared = Boolean(promotionOptions?.enabled && Array.isArray(promotionOptions?.selectedKeys) && promotionOptions.selectedKeys.length > 0);
   const selectedPromoteKeySet = new Set(promotionOptions?.selectedKeys || []);
@@ -1712,8 +1610,6 @@ export async function executeSchoolYearExcelMigration({
     feeTypesSnap,
     studentsSnap,
     paymentsSnap,
-    prevClassesSnap,
-    prevStudentsSnap,
     nextClassesSnap,
     nextStudentsSnap,
     schoolDocSnap,
@@ -1728,8 +1624,6 @@ export async function executeSchoolYearExcelMigration({
     getDocs(query(collection(db, "feeTypes"), where("schoolId", "==", schoolId), where("year", "==", year))),
     getDocs(query(collection(db, "students"), where("schoolId", "==", schoolId), where("year", "==", year))),
     getDocs(query(collection(db, "payments"), where("schoolId", "==", schoolId), where("year", "==", year))),
-    getDocs(query(collection(db, "classes"), where("schoolId", "==", schoolId), where("year", "==", prevYear))),
-    getDocs(query(collection(db, "students"), where("schoolId", "==", schoolId), where("year", "==", prevYear))),
     shouldPromoteCleared ? getDocs(query(collection(db, "classes"), where("schoolId", "==", schoolId), where("year", "==", nextYear))) : Promise.resolve({ docs: [] }),
     shouldPromoteCleared ? getDocs(query(collection(db, "students"), where("schoolId", "==", schoolId), where("year", "==", nextYear))) : Promise.resolve({ docs: [] }),
     shouldPromoteCleared ? getDoc(doc(db, "schools", schoolId)).catch(() => null) : Promise.resolve(null),
@@ -1746,23 +1640,12 @@ export async function executeSchoolYearExcelMigration({
   const existingFeeTypes = toList(feeTypesSnap);
   const existingStudents = toList(studentsSnap);
   const existingPayments = toList(paymentsSnap);
-  const prevClasses = toList(prevClassesSnap);
-  const prevStudents = toList(prevStudentsSnap);
   const existingNextClasses = toList(nextClassesSnap);
   const existingNextStudents = toList(nextStudentsSnap);
   const existingEmployees = toList(employeesSnap);
   const existingPayrollSettings = toList(payrollSettingsSnap);
   const existingLoans = toList(payrollLoansSnap);
   const existingPayrolls = toList(payrollsSnap);
-
-  const prevClassById = new Map(prevClasses.map((c) => [c.id, c]));
-  const prevStudentByAdm = new Map();
-  const prevStudentByName = new Map();
-  prevStudents.forEach((s) => {
-    const adm = cleanStr(s.admissionNumber);
-    if (adm && adm !== "0") prevStudentByAdm.set(normKey(adm), s);
-    if (!prevStudentByName.has(normKey(s.fullName))) prevStudentByName.set(normKey(s.fullName), s);
-  });
 
   const classByName = new Map();
   let maxClassIndex = -1;
@@ -2071,38 +1954,12 @@ export async function executeSchoolYearExcelMigration({
 
   // 3. Students
   reportProgress(42, "Preparing students...");
+  const importedStudentIdsSet = new Set();
   preview.parsedSheets.students.forEach((row, idx) => {
     const cls = ensureClass(row.className);
     const premKey = row.admissionNumber && row.admissionNumber !== "0" ? normKey(row.admissionNumber) : "";
     const nameClassKey = `${normKey(row.fullName)}|${cls.id}`;
     const existingStudent = (premKey && studentByPrem.get(premKey)) || studentByNameClass.get(nameClassKey);
-
-    const matchedPrevStudent =
-      (premKey && prevStudentByAdm.get(premKey))
-      || prevStudentByName.get(normKey(row.fullName))
-      || null;
-    const isPromotedFromPrior = Boolean(
-      row.promotedFromPreviousYear
-      || existingStudent?.promotedFromStudentId
-      || Number(existingStudent?.promotedFromYear || 0) > 0
-      || matchedPrevStudent,
-    );
-    const promotionMeta = isPromotedFromPrior
-      ? {
-          promotedFromStudentId:
-            existingStudent?.promotedFromStudentId
-            || matchedPrevStudent?.id
-            || "",
-          promotedFromYear:
-            Number(row.promotedFromYear || 0)
-            || Number(existingStudent?.promotedFromYear || 0)
-            || (matchedPrevStudent ? Number(matchedPrevStudent.year || prevYear) : prevYear),
-          promotedFromClassName:
-            cleanStr(row.promotedFromClassName)
-            || cleanStr(existingStudent?.promotedFromClassName)
-            || (matchedPrevStudent ? (prevClassById.get(matchedPrevStudent.classId)?.name || matchedPrevStudent.className || "") : ""),
-        }
-      : {};
 
     const payload = {
       fullName: row.fullName,
@@ -2117,7 +1974,6 @@ export async function executeSchoolYearExcelMigration({
       status: row.status || "active",
       schoolId,
       year,
-      ...promotionMeta,
     };
 
     const rowKey = row.rowKey || `st_${idx}_${normHeaderKey(row.admissionNumber || row.fullName) || idx}`;
@@ -2126,7 +1982,6 @@ export async function executeSchoolYearExcelMigration({
         ops.push((batch) => {
           batch.update(doc(db, "students", existingStudent.id), {
             ...payload,
-            ...(isPromotedFromPrior && !existingStudent.promotedAt ? { promotedAt: serverTimestamp() } : {}),
             updatedAt: serverTimestamp(),
           });
         });
@@ -2135,6 +1990,7 @@ export async function executeSchoolYearExcelMigration({
       } else {
         counts.students.skipped += 1;
       }
+      importedStudentIdsSet.add(existingStudent.id);
       importedStudentsByRowKey.set(rowKey, { student: existingStudent, classObj: cls, row });
     } else {
       const ref = doc(collection(db, "students"));
@@ -2145,7 +2001,6 @@ export async function executeSchoolYearExcelMigration({
       ops.push((batch) => {
         batch.set(ref, {
           ...payload,
-          ...(isPromotedFromPrior ? { promotedAt: serverTimestamp() } : {}),
           routeId: "",
           routeCode: "",
           importedFrom: preview.filename,
@@ -2154,6 +2009,7 @@ export async function executeSchoolYearExcelMigration({
         });
       });
       counts.students.created += 1;
+      importedStudentIdsSet.add(createdStudent.id);
       importedStudentsByRowKey.set(rowKey, { student: createdStudent, classObj: cls, row });
     }
   });
@@ -2208,6 +2064,15 @@ export async function executeSchoolYearExcelMigration({
       existingClasses.find((c) => c.id === targetClassId)
       || Array.from(classByName.values()).find((c) => c.id === targetClassId)
       || ensureClass(row.className || "Unassigned");
+
+    if (!importedStudentIdsSet.has(student.id)) {
+      importedStudentIdsSet.add(student.id);
+      importedStudentsByRowKey.set(`db_${student.id}`, {
+        student,
+        classObj: targetClass,
+        row: { rowKey: `db_${student.id}`, fullName: student.fullName, className: targetClass.name },
+      });
+    }
 
     let feeType = feeTypeByClassAndName.get(`${targetClass.id}|${normKey(row.feeTypeName)}`);
     if (!feeType) {
@@ -2721,7 +2586,7 @@ export async function executeSchoolYearExcelMigration({
         return;
       }
 
-      const targetClassName = cleanStr(promotionClassByKey[rowKey] || row.promoteToClassName);
+      const targetClassName = cleanStr(promotionClassByKey[rowKey]);
       if (!targetClassName) {
         counts.promotedStudents.skipped += 1;
         return;

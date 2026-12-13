@@ -410,7 +410,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
   const [migResult, setMigResult] = useState(null);
   const [migCopied, setMigCopied] = useState(false);
   const [excelMigSchoolId, setExcelMigSchoolId] = useState(() => schoolId || schools[0]?.id || "");
-  const [excelMigYear, setExcelMigYear] = useState(() => String(activeYear || currentYear));
+  const [excelMigYear, setExcelMigYear] = useState(() => String(Math.min(Number(activeYear || currentYear), currentYear)));
   const [excelMigIncludeFees, setExcelMigIncludeFees] = useState(true);
   const [excelMigIncludePayroll, setExcelMigIncludePayroll] = useState(true);
   const [excelMigMode, setExcelMigMode] = useState("merge");
@@ -438,7 +438,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
 
   useEffect(() => {
     if (activeYear) {
-      setExcelMigYear(String(activeYear));
+      setExcelMigYear(String(Math.min(Number(activeYear), currentYear)));
       setMigYear(String(activeYear));
     }
   }, [activeYear]);
@@ -810,14 +810,16 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       ...schoolYears,
       ...(Array.isArray(availableYears) ? availableYears : []),
       activeYear,
+      currentYear - 5,
+      currentYear - 4,
+      currentYear - 3,
       currentYear - 2,
       currentYear - 1,
       currentYear,
-      currentYear + 1,
     ]
       .map((y) => Number(y))
-      .filter((y) => Number.isFinite(y) && y >= 2000 && y <= 2100);
-    return Array.from(new Set(baseYears)).sort((a, b) => b - a);
+      .filter((y) => Number.isFinite(y) && y >= 2000 && y <= currentYear);
+    return Array.from(new Set(baseYears)).sort((a, b) => a - b);
   }, [selectedExcelSchool, availableYears, activeYear]);
 
   async function handleDownloadExcelTemplate(templateMode) {
@@ -829,6 +831,12 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
     const targetYr = Number(excelMigYear);
     if (!Number.isFinite(targetYr) || targetYr < 2000 || targetYr > 2100) {
       setExcelMigError("Enter a valid academic year (e.g., 2026).");
+      return;
+    }
+    if (targetYr > currentYear) {
+      setExcelMigError(
+        `Cannot use future academic year ${targetYr} ahead of ${currentYear}. Excel migration must start from an earlier/previous academic year first and move forward.`,
+      );
       return;
     }
     if (!excelMigIncludeFees && !excelMigIncludePayroll) {
@@ -869,6 +877,12 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
     const targetYr = Number(excelMigYear);
     if (!Number.isFinite(targetYr) || targetYr < 2000 || targetYr > 2100) {
       setExcelMigError("Enter a valid target academic year before uploading.");
+      return;
+    }
+    if (targetYr > currentYear) {
+      setExcelMigError(
+        `Cannot upload for future academic year ${targetYr} ahead of ${currentYear}. Excel migration must start from an earlier/previous academic year first and move forward.`,
+      );
       return;
     }
     setBusyMode("excel_inspect");
@@ -912,6 +926,12 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
     const targetYr = Number(excelMigYear);
     if (!Number.isFinite(targetYr) || targetYr < 2000 || targetYr > 2100) {
       setExcelMigError("Enter a valid target academic year.");
+      return;
+    }
+    if (targetYr > currentYear) {
+      setExcelMigError(
+        `Cannot import for future academic year ${targetYr} ahead of ${currentYear}. Excel migration must start from an earlier/previous academic year first and move forward.`,
+      );
       return;
     }
     if (excelMigPromoteEnabled && excelMigPromoteSelectedKeys.length > 0) {
@@ -1192,8 +1212,9 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
             <div>
               <strong>School &amp; Academic Year Excel Migration (Download Template &amp; Upload Data)</strong>
               <small>
-                Select a school and academic year to download a formatted Excel workbook (blank template or existing records),
-                fill or update your School Fees &amp; Payroll sheets, and upload it back strictly scoped to that school and year.
+                Start from the earliest/previous academic year first and move forward (future years are not allowed). Each Excel
+                workbook holds one academic year only—on upload, the system automatically calculates each student&apos;s Fee Status from
+                Payments against Fee_Structure and offers to promote fee-cleared students to the next year.
               </small>
             </div>
           </div>
@@ -1215,16 +1236,16 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
               </select>
             </label>
             <label>
-              Target Academic Year
+              Target Academic Year (Earlier Year First)
               <input
                 type="number"
                 min={2000}
-                max={2100}
+                max={currentYear}
                 list="excel-mig-year-options"
                 value={excelMigYear}
                 onChange={(e) => setExcelMigYear(e.target.value)}
                 disabled={Boolean(busyMode)}
-                placeholder={String(activeYear || currentYear)}
+                placeholder={String(Math.min(Number(activeYear || currentYear), currentYear))}
               />
               <datalist id="excel-mig-year-options">
                 {excelYearOptions.map((yr) => (
@@ -1355,11 +1376,9 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
                       <div>
                         <strong>Fee Completion &amp; Student Promotion Assessment ({analysis.targetYear})</strong>
                         <small>
-                          Evaluated against required class fees: <strong>{analysis.clearedCount}</strong> fee-cleared,{" "}
+                          Computed from Payments vs registered fees (Fee_Structure): <strong>{analysis.clearedCount}</strong> fee-cleared,{" "}
                           <strong>{analysis.partialOrUnpaidCount}</strong> owing balance
                           {analysis.noFeeConfigCount > 0 ? `, ${analysis.noFeeConfigCount} without configured fees` : ""}
-                          {" • "}
-                          <strong>{analysis.promotedFromPriorCount}</strong> promoted from {analysis.prevYear}
                           {analysis.alreadyPromotedCount > 0 ? ` • ${analysis.alreadyPromotedCount} already in ${analysis.nextYear}` : ""}
                         </small>
                       </div>
@@ -1487,7 +1506,6 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
                             <tr>
                               <th>Student</th>
                               <th>Class</th>
-                              <th>From Prior Year</th>
                               <th>Required Fee</th>
                               <th>Paid</th>
                               <th>Balance</th>
@@ -1502,11 +1520,6 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
                                   {item.admissionNumber ? <div className="muted" style={{ fontSize: 12 }}>{item.admissionNumber}</div> : null}
                                 </td>
                                 <td>{item.className}</td>
-                                <td>
-                                  {item.promotedFromPrior
-                                    ? `Yes (${item.promotedFromYear || analysis.prevYear}${item.promotedFromClassName ? ` • ${item.promotedFromClassName}` : ""})`
-                                    : "No"}
-                                </td>
                                 <td className="money-cell">{money.format(item.requiredFee)}</td>
                                 <td className="money-cell">{money.format(item.totalPaid)}</td>
                                 <td className="money-cell">{money.format(item.balance)}</td>
