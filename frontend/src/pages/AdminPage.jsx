@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Building2, Check, Copy, Database, Download, FileDown, KeyRound, MessageCircle, Pencil, Plus, RefreshCw, Server, SlidersHorizontal, Upload } from "lucide-react";
-import { addDoc, collection, db, deleteDoc, doc, downloadSqliteBackupFile, fetchMirrorSyncStatus, fetchNeonSchemaInfo, generateExternalMigrationSql, getCurrentSyncProgress, getInstallStatus, getNeonStatus, initializeNeonTables, onSnapshot, query, subscribeSyncProgress, switchDatabaseEngine, serverTimestamp, setDoc, testInstallConnection, unifiedSignOut, updateAdminAuthConfig, updateDoc } from "../services/dbClient";
+import { addDoc, collection, db, deleteDoc, doc, downloadSqliteBackupFile, fetchMirrorSyncStatus, fetchNeonSchemaInfo, generateExternalMigrationSql, getConfiguredBackendUrl, getCurrentSyncProgress, getInstallStatus, getNeonStatus, initializeNeonTables, onSnapshot, query, subscribeSyncProgress, switchDatabaseEngine, serverTimestamp, setDoc, testBackendConnection, testInstallConnection, unifiedSignOut, updateAdminAuthConfig, updateDoc } from "../services/dbClient";
 import { isFirebaseReady, parseFirebaseConfigSnippet } from "../services/firebase";
 import { Loader, Modal, Panel, DataTable, SyncProgressCard } from "../components/UiPrimitives";
 import { formatByteSize, inspectBackupFile, restoreBackupBundle, runDatabaseBackup, runSystemBackup, triggerBlobDownload } from "../services/backup";
@@ -422,6 +422,9 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
   const [excelMigProgress, setExcelMigProgress] = useState(null);
   const [excelMigMessage, setExcelMigMessage] = useState("");
   const [excelMigError, setExcelMigError] = useState("");
+  const [showApiConfig, setShowApiConfig] = useState(false);
+  const [apiUrlInput, setApiUrlInput] = useState(() => getConfiguredBackendUrl());
+  const [apiMsg, setApiMsg] = useState({ type: "", text: "" });
   const [panelSyncProgress, setPanelSyncProgress] = useState(() => getCurrentSyncProgress());
 
   useEffect(() => {
@@ -1826,6 +1829,102 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
             </button>
           </div>
         </form>
+
+        {profile?.role === "super_admin" && (
+          <div className="backup-restore-card">
+            <div className="restore-header-row">
+              <div>
+                <strong>Backend API: <code>{getConfiguredBackendUrl() || "Same Origin (/api)"}</code></strong>
+                <small>
+                  Configure or verify the Backend API endpoint used by this frontend.
+                </small>
+              </div>
+              <button
+                type="button"
+                className="action-button secondary-button"
+                onClick={() => {
+                  setShowApiConfig((prev) => !prev);
+                  setApiMsg({ type: "", text: "" });
+                }}
+                disabled={Boolean(busyMode)}
+              >
+                <Server size={15} />
+                {showApiConfig ? "Hide API URL" : "Change API URL"}
+              </button>
+            </div>
+            {showApiConfig && (
+              <div style={{ display: "grid", gap: 8 }}>
+                <input
+                  type="url"
+                  placeholder="https://api.yourschool.com or http://YOUR_SERVER:4000"
+                  value={apiUrlInput}
+                  onChange={(e) => {
+                    setApiUrlInput(e.target.value);
+                    setApiMsg({ type: "", text: "" });
+                  }}
+                />
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="primary compact-button"
+                    disabled={Boolean(busyMode)}
+                    onClick={async () => {
+                      setBusyMode("api_url_test");
+                      setApiMsg({ type: "", text: "" });
+                      try {
+                        const res = await testBackendConnection(apiUrlInput.trim(), { persist: true });
+                        setApiMsg({
+                          type: "success",
+                          text: `Connected to ${res.baseUrl || "Same Origin"} (${res.latencyMs}ms).`,
+                        });
+                        await refreshDbStatus(true);
+                      } catch (err) {
+                        setApiMsg({
+                          type: "error",
+                          text: err?.message || "Failed to reach Backend API server.",
+                        });
+                      } finally {
+                        setBusyMode("");
+                      }
+                    }}
+                  >
+                    {busyMode === "api_url_test" ? <Loader small /> : <Server size={14} />}
+                    {busyMode === "api_url_test" ? "Connecting..." : "Connect Backend API"}
+                  </button>
+                  {getConfiguredBackendUrl() && (
+                    <button
+                      type="button"
+                      className="action-button secondary-button compact-button"
+                      disabled={Boolean(busyMode)}
+                      onClick={async () => {
+                        setBusyMode("api_url_reset");
+                        setApiMsg({ type: "", text: "" });
+                        try {
+                          setApiUrlInput("");
+                          const res = await testBackendConnection("", { persist: true });
+                          setApiMsg({ type: "success", text: `Reset to Same Origin (${res.latencyMs}ms).` });
+                          await refreshDbStatus(true);
+                        } catch (err) {
+                          setApiMsg({ type: "error", text: err?.message || "Same-origin /api is unreachable." });
+                        } finally {
+                          setBusyMode("");
+                        }
+                      }}
+                    >
+                      {busyMode === "api_url_reset" && <Loader small />}
+                      Use Same Origin
+                    </button>
+                  )}
+                </div>
+                {apiMsg.text && (
+                  <p className={apiMsg.type === "error" ? "error" : "success"} style={{ margin: 0 }}>
+                    {apiMsg.text}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="neon-tools-row">
           {isSqlLive && (

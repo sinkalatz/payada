@@ -1,7 +1,25 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowRight, BadgeDollarSign, Check, CircleDollarSign, Download, FileDown, GraduationCap, KeyRound, LogOut, Server, ShieldCheck, TrendingUp, UsersRound } from "lucide-react";
 import { GoogleAuthProvider, createUserWithEmailAndPassword, deleteUser, signInWithCredential, signInWithEmailAndPassword, signInWithPopup, updateProfile } from "firebase/auth";
-import { collection, db, deleteDoc, doc, getConfiguredBackendUrl, getDoc, loginWithFirebaseIdToken, loginWithGoogleCredential, loginWithSqlPassword, registerWithSqlPassword, serverTimestamp, setDoc, testBackendConnection, unifiedSignOut, updateDoc } from "../services/dbClient";
+import {
+  collection,
+  db,
+  deleteDoc,
+  doc,
+  getConfiguredBackendUrl,
+  getDoc,
+  isBackendApiFailed,
+  loginWithFirebaseIdToken,
+  loginWithGoogleCredential,
+  loginWithSqlPassword,
+  registerWithSqlPassword,
+  serverTimestamp,
+  setDoc,
+  subscribeBackendApiFailure,
+  testBackendConnection,
+  unifiedSignOut,
+  updateDoc,
+} from "../services/dbClient";
 import { auth, isFirebaseReady } from "../services/firebase";
 import BrandMark from "../components/BrandMark";
 import { GoogleGsiButton } from "../components/InstallWizard";
@@ -117,10 +135,20 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
   const [apiUrlInput, setApiUrlInput] = useState(() => getConfiguredBackendUrl());
   const [apiBusy, setApiBusy] = useState(false);
   const [apiMsg, setApiMsg] = useState({ type: "", text: "" });
+  const [apiFailed, setApiFailed] = useState(() => Boolean(installStatus?.backendMissing || isBackendApiFailed()));
 
   useEffect(() => {
     setMode(initialMode === "signup" ? "signup" : "signin");
   }, [initialMode]);
+
+  useEffect(() => {
+    if (installStatus?.backendMissing) {
+      setApiFailed(true);
+    }
+    return subscribeBackendApiFailure((state) => {
+      setApiFailed(Boolean(state?.failed || installStatus?.backendMissing));
+    });
+  }, [installStatus?.backendMissing]);
 
   const activeProvider = installStatus?.provider || "none";
   const isSqlProvider = activeProvider !== "firebase" && activeProvider !== "none";
@@ -132,8 +160,13 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
       .then((snap) => {
         if (active) setBootstrapReady(snap.exists());
       })
-      .catch(() => {
-        if (active) setBootstrapReady(true);
+      .catch((err) => {
+        if (active) {
+          setBootstrapReady(true);
+          if (err?.backendUnreachable || Number(err?.status) >= 502) {
+            setApiFailed(true);
+          }
+        }
       });
     return () => {
       active = false;
@@ -208,6 +241,9 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
       }
     } catch (err) {
       console.error("Email sign-in failed", err);
+      if (err?.backendUnreachable || Number(err?.status) >= 502) {
+        setApiFailed(true);
+      }
       setError(formatAuthError(err));
     } finally {
       setBusy(false);
@@ -226,6 +262,9 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
       }
     } catch (err) {
       console.error("Google OAuth sign-in failed", err);
+      if (err?.backendUnreachable || Number(err?.status) >= 502) {
+        setApiFailed(true);
+      }
       setError(formatAuthError(err));
     } finally {
       setBusy(false);
@@ -348,95 +387,101 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
           </div>
         )}
 
-        <div style={{ borderTop: "1px solid var(--line)", paddingTop: 12, marginTop: 6, display: "grid", gap: 8 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <small style={{ color: "var(--muted)" }}>
-              Backend API: <code>{getConfiguredBackendUrl() || "Same Origin (/api)"}</code>
-            </small>
-            <button
-              type="button"
-              className="secondary compact-button"
-              onClick={() => {
-                setShowApiConfig((prev) => !prev);
-                setApiMsg({ type: "", text: "" });
-              }}
-            >
-              <Server size={13} />
-              {showApiConfig ? "Hide API URL" : "Change API URL"}
-            </button>
-          </div>
-          {showApiConfig && (
-            <div style={{ display: "grid", gap: 8 }}>
-              <input
-                type="url"
-                placeholder="https://api.yourschool.com or http://YOUR_SERVER:4000"
-                value={apiUrlInput}
-                onChange={(e) => {
-                  setApiUrlInput(e.target.value);
+        {(apiFailed || showApiConfig) && (
+          <div style={{ borderTop: "1px solid var(--line)", paddingTop: 12, marginTop: 6, display: "grid", gap: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <small style={{ color: "var(--muted)" }}>
+                Backend API: <code>{getConfiguredBackendUrl() || "Same Origin (/api)"}</code>
+              </small>
+              <button
+                type="button"
+                className="secondary compact-button"
+                onClick={() => {
+                  setShowApiConfig((prev) => !prev);
                   setApiMsg({ type: "", text: "" });
                 }}
-              />
-              <div className="row-actions">
-                <button
-                  type="button"
-                  className="primary compact-button"
-                  disabled={apiBusy}
-                  onClick={async () => {
-                    setApiBusy(true);
+              >
+                <Server size={13} />
+                {showApiConfig ? "Hide API URL" : "Change API URL"}
+              </button>
+            </div>
+            {showApiConfig && (
+              <div style={{ display: "grid", gap: 8 }}>
+                <input
+                  type="url"
+                  placeholder="https://api.yourschool.com or http://YOUR_SERVER:4000"
+                  value={apiUrlInput}
+                  onChange={(e) => {
+                    setApiUrlInput(e.target.value);
                     setApiMsg({ type: "", text: "" });
-                    try {
-                      const res = await testBackendConnection(apiUrlInput.trim(), { persist: true });
-                      setApiMsg({
-                        type: "success",
-                        text: `Connected to ${res.baseUrl || "Same Origin"} (${res.latencyMs}ms).`,
-                      });
-                      await onRefreshInstallStatus?.();
-                    } catch (err) {
-                      setApiMsg({
-                        type: "error",
-                        text: err?.message || "Failed to reach Backend API server.",
-                      });
-                    } finally {
-                      setApiBusy(false);
-                    }
                   }}
-                >
-                  {apiBusy && <Loader small />}
-                  {apiBusy ? "Connecting..." : "Connect Backend API"}
-                </button>
-                {getConfiguredBackendUrl() && (
+                />
+                <div className="row-actions">
                   <button
                     type="button"
-                    className="secondary compact-button"
+                    className="primary compact-button"
                     disabled={apiBusy}
                     onClick={async () => {
                       setApiBusy(true);
                       setApiMsg({ type: "", text: "" });
                       try {
-                        setApiUrlInput("");
-                        const res = await testBackendConnection("", { persist: true });
-                        setApiMsg({ type: "success", text: `Reset to Same Origin (${res.latencyMs}ms).` });
+                        const res = await testBackendConnection(apiUrlInput.trim(), { persist: true });
+                        setApiFailed(false);
+                        setApiMsg({
+                          type: "success",
+                          text: `Connected to ${res.baseUrl || "Same Origin"} (${res.latencyMs}ms).`,
+                        });
                         await onRefreshInstallStatus?.();
                       } catch (err) {
-                        setApiMsg({ type: "error", text: err?.message || "Same-origin /api is unreachable." });
+                        setApiFailed(true);
+                        setApiMsg({
+                          type: "error",
+                          text: err?.message || "Failed to reach Backend API server.",
+                        });
                       } finally {
                         setApiBusy(false);
                       }
                     }}
                   >
                     {apiBusy && <Loader small />}
-                    Use Same Origin
+                    {apiBusy ? "Connecting..." : "Connect Backend API"}
                   </button>
+                  {getConfiguredBackendUrl() && (
+                    <button
+                      type="button"
+                      className="secondary compact-button"
+                      disabled={apiBusy}
+                      onClick={async () => {
+                        setApiBusy(true);
+                        setApiMsg({ type: "", text: "" });
+                        try {
+                          setApiUrlInput("");
+                          const res = await testBackendConnection("", { persist: true });
+                          setApiFailed(false);
+                          setApiMsg({ type: "success", text: `Reset to Same Origin (${res.latencyMs}ms).` });
+                          await onRefreshInstallStatus?.();
+                        } catch (err) {
+                          setApiFailed(true);
+                          setApiMsg({ type: "error", text: err?.message || "Same-origin /api is unreachable." });
+                        } finally {
+                          setApiBusy(false);
+                        }
+                      }}
+                    >
+                      {apiBusy && <Loader small />}
+                      Use Same Origin
+                    </button>
+                  )}
+                </div>
+                {apiMsg.text && (
+                  <p className={apiMsg.type === "error" ? "error" : "success"} style={{ margin: 0 }}>
+                    {apiMsg.text}
+                  </p>
                 )}
               </div>
-              {apiMsg.text && (
-                <p className={apiMsg.type === "error" ? "error" : "success"} style={{ margin: 0 }}>
-                  {apiMsg.text}
-                </p>
-              )}
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </section>
     </main>
   );

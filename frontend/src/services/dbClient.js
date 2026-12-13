@@ -617,6 +617,36 @@ export function setConfiguredBackendUrl(rawUrl) {
   return normalized;
 }
 
+let backendApiFailureState = { failed: false, message: "" };
+const backendApiFailureListeners = new Set();
+
+function emitBackendApiFailure(failed, message = "") {
+  const next = { failed: Boolean(failed), message: failed ? String(message || "") : "" };
+  if (backendApiFailureState.failed === next.failed && backendApiFailureState.message === next.message) {
+    return;
+  }
+  backendApiFailureState = next;
+  backendApiFailureListeners.forEach((cb) => {
+    try {
+      cb(next);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function isBackendApiFailed() {
+  return Boolean(backendApiFailureState.failed);
+}
+
+export function subscribeBackendApiFailure(callback) {
+  if (typeof callback !== "function") return () => {};
+  backendApiFailureListeners.add(callback);
+  return () => {
+    backendApiFailureListeners.delete(callback);
+  };
+}
+
 const DEFAULT_API_TIMEOUT_MS = 35000;
 
 async function fetchWithTimeout(
@@ -660,6 +690,7 @@ async function fetchWithTimeout(
       e.timedOut = true;
       if (markUnreachableOnTimeout) {
         e.backendUnreachable = true;
+        emitBackendApiFailure(true, e.message);
       }
       throw e;
     }
@@ -671,6 +702,7 @@ async function fetchWithTimeout(
       `Unable to reach Backend API (${target}). Start the Node backend server (./start-forever.sh or cd backend && npm start) and open http://SERVER:4000, or connect your Backend API URL above.`,
     );
     e.backendUnreachable = true;
+    emitBackendApiFailure(true, e.message);
     throw e;
   } finally {
     if (typeof window !== "undefined") {
@@ -708,10 +740,16 @@ async function parseJsonApiResponse(res) {
     );
     err.status = res.status;
     err.backendUnreachable = true;
+    emitBackendApiFailure(true, err.message);
     throw err;
   }
 
   if (!res.ok) {
+    if (res.status >= 502) {
+      emitBackendApiFailure(true, body.error || `Backend API returned HTTP ${res.status}.`);
+    } else {
+      emitBackendApiFailure(false);
+    }
     if (res.status === 401 && body.sessionRevoked) {
       customSession = null;
       saveSessionIdLocally("");
@@ -728,6 +766,7 @@ async function parseJsonApiResponse(res) {
     throw err;
   }
 
+  emitBackendApiFailure(false);
   return body;
 }
 
@@ -784,6 +823,7 @@ export async function testBackendConnection(rawUrl = "", { persist = true } = {}
     setConfiguredBackendUrl(base);
     installInfoCache = statusJson;
   }
+  emitBackendApiFailure(false);
 
   return {
     ok: true,
