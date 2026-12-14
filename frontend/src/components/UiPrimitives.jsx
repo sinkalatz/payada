@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, ShieldCheck, X } from "lucide-react";
+import BrandMark from "./BrandMark";
 import { compareTableCells, logoutUser } from "../utils/appHelpers";
 
 export function Loader({ small = false, className = "" }) {
@@ -7,12 +8,80 @@ export function Loader({ small = false, className = "" }) {
   return <div className={classes} role="status" aria-label="Loading" />;
 }
 
-export function Splash({ label = "Loading system..." }) {
+export function Splash({ label = "Preparing workspace..." }) {
   return (
-    <main className="splash">
-      <Loader />
-      <p className="splash-status-text">{label}</p>
+    <main className="splash" aria-busy="true" aria-live="polite">
+      <div className="splash-card">
+        <div className="splash-brand-row">
+          <BrandMark size={44} />
+          <div className="splash-brand-copy">
+            <strong>School Operations</strong>
+            <span>Fees, Receipts &amp; Payroll</span>
+          </div>
+        </div>
+        <div className="splash-progress-track" aria-hidden="true">
+          <div className="splash-progress-bar" />
+        </div>
+        <p className="splash-status-text">{label}</p>
+      </div>
     </main>
+  );
+}
+
+export function StatSkeletonGrid({ count = 4 }) {
+  return (
+    <div className="stats-grid" aria-hidden="true">
+      {Array.from({ length: count }).map((_, idx) => (
+        <div key={idx} className="stat sk-stat-card">
+          <div className="sk-box sk-icon" />
+          <div className="sk-box sk-line sk-w-45" />
+          <div className="sk-box sk-line sk-line-lg sk-w-65" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function ListSkeleton({ rows = 4, label = "Loading items..." }) {
+  return (
+    <div className="sk-list" role="status" aria-label={label}>
+      {Array.from({ length: rows }).map((_, idx) => (
+        <div key={idx} className="sk-list-row">
+          <div className="sk-list-main">
+            <div className="sk-box sk-line sk-w-35" />
+            <div className="sk-box sk-line sk-w-55" />
+          </div>
+          <div className="sk-list-actions">
+            <div className="sk-box sk-input" />
+            <div className="sk-box sk-btn" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function PageLoadingSkeleton({ label = "Loading page..." }) {
+  return (
+    <div className="sk-page" role="status" aria-label={label}>
+      <StatSkeletonGrid count={4} />
+      <section className="panel sk-panel" aria-hidden="true">
+        <div className="panel-heading">
+          <div className="sk-box sk-line sk-line-md sk-w-30" />
+          <div className="sk-box sk-btn" />
+        </div>
+        <div className="sk-table-skeleton">
+          {Array.from({ length: 6 }).map((_, rIdx) => (
+            <div key={rIdx} className="sk-table-line-row">
+              <div className="sk-box sk-line sk-w-10" />
+              <div className="sk-box sk-line sk-w-30" />
+              <div className="sk-box sk-line sk-w-25" />
+              <div className="sk-box sk-line sk-w-20" />
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -156,9 +225,9 @@ export function DataTable({
             <option value="all">All</option>
           </select>
         </label>
-        <span>Showing {shownStart}-{shownEnd} of {totalRows}</span>
+        <span>{loading && totalRows === 0 ? loadingText : `Showing ${shownStart}-${shownEnd} of ${totalRows}`}</span>
       </div>
-      <div className="table-wrap">
+      <div className="table-wrap" aria-busy={loading && totalRows === 0}>
         <table>
           <thead>
             <tr><th>SN</th>{columns.map((column, index) => (
@@ -172,14 +241,16 @@ export function DataTable({
           </thead>
           <tbody>
             {loading && totalRows === 0 ? (
-              <tr>
-                <td colSpan={columns.length + 1}>
-                  <div className="loading-state-box">
-                    <Loader />
-                    <span>{loadingText}</span>
-                  </div>
-                </td>
-              </tr>
+              Array.from({ length: 6 }).map((_, rowIdx) => (
+                <tr key={`sk-${rowIdx}`} className="sk-table-tr" aria-hidden="true">
+                  <td><div className="sk-box sk-cell sk-cell-sn" /></td>
+                  {columns.map((col, colIdx) => (
+                    <td key={col}>
+                      <div className={`sk-box sk-cell ${(rowIdx + colIdx) % 3 === 0 ? "sk-w-75" : (rowIdx + colIdx) % 2 === 0 ? "sk-w-55" : "sk-w-90"}`} />
+                    </td>
+                  ))}
+                </tr>
+              ))
             ) : totalRows === 0 ? (
               <tr><td colSpan={columns.length + 1} className="empty">{emptyText}</td></tr>
             ) : visibleRows.map((row, index) => (

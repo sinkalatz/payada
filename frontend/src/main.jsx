@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  Archive,
   ArrowRight,
   BadgeDollarSign,
   Banknote,
@@ -8,12 +9,18 @@ import {
   Building2,
   CalendarDays,
   CheckCircle2,
+  ChevronDown,
   CircleDollarSign,
+  ClipboardList,
+  Database,
   Download,
   FileDown,
+  FileSpreadsheet,
+  KeyRound,
   Landmark,
   LogOut,
   Menu,
+  MessageCircle,
   Plus,
   ReceiptText,
   RefreshCw,
@@ -23,6 +30,7 @@ import {
   Trash2,
   TrendingUp,
   UserCheck,
+  UserPlus,
   UserRound,
   UsersRound,
   UserX,
@@ -32,15 +40,18 @@ import {
   clearInstallCaches,
   db,
   doc,
+  fetchGitUpdateStatus,
   fetchSchoolSummary,
   getInstallStatus,
   serverTimestamp,
+  subscribeActiveDbReads,
   updateDoc,
 } from "./services/dbClient";
 import BrandMark from "./components/BrandMark";
 import BackendConnectGate from "./components/BackendConnectGate";
+import { GitUpdateModal } from "./components/GitUpdateManager";
 import { FirstInstallWizard } from "./components/InstallWizard";
-import { AuthLoadError, Loader, Modal, Splash } from "./components/UiPrimitives";
+import { AuthLoadError, Loader, Modal, PageLoadingSkeleton, Splash } from "./components/UiPrimitives";
 import {
   isPreAuthPath,
   parseRoute,
@@ -59,6 +70,7 @@ import {
   currentYear,
   getLocalActiveModule,
   logoutUser,
+  prefetchSchoolWorkspace,
   recordActivity,
   roleLabel,
   safeImageUrl,
@@ -123,13 +135,10 @@ const Admin = lazy(() =>
 );
 
 function SectionLoadingFallback() {
-  return (
-    <div className="loading-state-box">
-      <Loader />
-      <span>Loading page...</span>
-    </div>
-  );
+  return <PageLoadingSkeleton />;
 }
+
+const SUPER_ONLY_ADMIN_TABS = new Set(["whatsapp", "migration", "backup", "database"]);
 
 function isRoutePermitted(parsedRoute, profile) {
   if (!parsedRoute || parsedRoute.section === "unknown") return false;
@@ -139,7 +148,7 @@ function isRoutePermitted(parsedRoute, profile) {
   if (parsedRoute.page === "page_setup") return isSuper || profile.role === "school_admin";
   if (parsedRoute.page === "admin") {
     if (!isSuper && profile.role !== "school_admin") return false;
-    if ((parsedRoute.adminTab === "backup" || parsedRoute.adminTab === "whatsapp") && !isSuper) {
+    if (SUPER_ONLY_ADMIN_TABS.has(parsedRoute.adminTab) && !isSuper) {
       return false;
     }
     return true;
@@ -319,13 +328,35 @@ function App() {
         }}
         onInstalled={async (res) => {
           clearInstallCaches();
-          const fresh = await getInstallStatus(true);
-          setInstallState({ loading: false, status: fresh });
           if (res?.keptExistingSuperAdmin) {
             setInstallNotice("Installation complete. Sign in with your existing Super Admin credentials.");
           } else {
             setInstallNotice("");
           }
+          if (res?.installed) {
+            const optimisticStatus = {
+              ...(installState.status || {}),
+              installed: true,
+              provider: res.provider || installState.status?.provider || "none",
+              googleClientId: res.googleClientId ?? installState.status?.googleClientId ?? "",
+              firebaseConfig: res.firebaseConfig ?? installState.status?.firebaseConfig ?? null,
+              schemaReady: true,
+              hasUsers: true,
+              backendMissing: false,
+            };
+            setInstallState({ loading: false, status: optimisticStatus });
+            route.navigate("/login", { replace: true });
+            getInstallStatus(true)
+              .then((fresh) => {
+                if (fresh && !fresh.backendMissing && fresh.installed) {
+                  setInstallState({ loading: false, status: fresh });
+                }
+              })
+              .catch(() => {});
+            return;
+          }
+          const fresh = await getInstallStatus(true);
+          setInstallState({ loading: false, status: fresh });
           route.navigate("/login", { replace: true });
         }}
       />
@@ -430,8 +461,18 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
   const [rolloverCopyPayroll, setRolloverCopyPayroll] = useState(true);
   const [dismissedYearNoticeKey, setDismissedYearNoticeKey] = useState("");
   const [schoolSummary, setSchoolSummary] = useState({ schools: [], statsBySchool: {} });
+  const [gitUpdateModalOpen, setGitUpdateModalOpen] = useState(false);
+  const [gitUpdateStatus, setGitUpdateStatus] = useState(null);
+  const [activeReads, setActiveReads] = useState(0);
+  const [openNavDropdowns, setOpenNavDropdowns] = useState({
+    school_users: true,
+    data_system: false,
+  });
+
+  useEffect(() => subscribeActiveDbReads(setActiveReads), []);
 
   const isSuper = profile.role === "super_admin";
+  const isApprovedSuper = isSuper && profile.status === "approved";
   const schoolFilter = isSuper ? selectedSchool : profile.schoolId;
   const schoolFilters = useMemo(() => (isSuper ? [] : [["__name__", "==", profile.schoolId]]), [isSuper, profile.schoolId]);
   const { items: rawSchools, loading: schoolsLoading, error: schoolsError } = useCollection(
@@ -459,6 +500,15 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
   useEffect(() => {
     refreshSchoolSummary();
   }, [refreshSchoolSummary, rawSchools.length]);
+
+  useEffect(() => {
+    if (!isApprovedSuper) return;
+    fetchGitUpdateStatus({ fetchRemote: true })
+      .then((res) => {
+        if (res && typeof res === "object") setGitUpdateStatus(res);
+      })
+      .catch(() => {});
+  }, [isApprovedSuper]);
 
   const schools = useMemo(() => {
     if (!isSuper) return rawSchools;
@@ -506,6 +556,12 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
     "name",
     Boolean(schoolFilter),
   );
+
+  useEffect(() => {
+    if (!schoolFilter) return;
+    prefetchSchoolWorkspace(schoolFilter, profile.selectedYear || currentYear, isSuper);
+  }, [schoolFilter, profile.selectedYear, isSuper]);
+
   const currentSchool = useMemo(() => schools.find((school) => school.id === schoolFilter), [schools, schoolFilter]);
   const schoolRecordYearStats = useMemo(() => {
     const counts = new Map();
@@ -719,9 +775,44 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
   }
 
   const navGroups = useMemo(() => {
+    const canManageSchoolUsers = isSuper || profile.role === "school_admin";
+    const schoolUsersDropdown = canManageSchoolUsers
+      ? {
+          id: "school_users",
+          label: "School & Users",
+          icon: UserCheck,
+          children: [
+            { key: "admin:users", page: "admin", adminTab: "users", label: "Users & Roles", icon: UsersRound },
+            { key: "admin:approvals", page: "admin", adminTab: "approvals", label: "Staff Approvals", icon: UserCheck },
+            { key: "admin:register", page: "admin", adminTab: "register", label: "Register & Invite", icon: UserPlus },
+            { key: "admin:tokens", page: "admin", adminTab: "tokens", label: "Access Tokens", icon: KeyRound },
+            { key: "admin:schools", page: "admin", adminTab: "schools", label: "Schools", icon: Building2 },
+            { key: "admin:logs", page: "admin", adminTab: "logs", label: "Activity Logs", icon: ClipboardList },
+            ...(isSuper
+              ? [{ key: "admin:whatsapp", page: "admin", adminTab: "whatsapp", label: "WhatsApp Setup", icon: MessageCircle }]
+              : []),
+          ],
+        }
+      : null;
+
+    const dataSystemDropdown = isSuper
+      ? {
+          id: "data_system",
+          label: "Data & System",
+          icon: Database,
+          children: [
+            { key: "admin:migration", page: "admin", adminTab: "migration", label: "Excel & SQL Migration", icon: FileSpreadsheet },
+            { key: "admin:backup", page: "admin", adminTab: "backup", label: "Backup & Restore", icon: Archive },
+            { key: "admin:database", page: "admin", adminTab: "database", label: "Database & Updates", icon: Database },
+            { key: "cleanup", page: "cleanup", label: "Data Cleanup", icon: Trash2 },
+          ],
+        }
+      : null;
+
     if (activeModule === "payroll") {
       const adminItems = [
-        ...(isSuper || profile.role === "school_admin" ? [["admin", "School & Users", UserCheck]] : []),
+        ...(schoolUsersDropdown ? [schoolUsersDropdown] : []),
+        ...(dataSystemDropdown ? [dataSystemDropdown] : []),
       ];
       return [
         {
@@ -775,9 +866,9 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
         label: "Configuration & Admin",
         items: [
           ["setup", "Academic Setup", Building2],
-          ...(isSuper || profile.role === "school_admin" ? [["page_setup", "Page Setup", SlidersHorizontal]] : []),
-          ...(isSuper || profile.role === "school_admin" ? [["admin", "School & Users", UserCheck]] : []),
-          ...(isSuper ? [["cleanup", "Data Cleanup", Trash2]] : []),
+          ...(canManageSchoolUsers ? [["page_setup", "Page Setup", SlidersHorizontal]] : []),
+          ...(schoolUsersDropdown ? [schoolUsersDropdown] : []),
+          ...(dataSystemDropdown ? [dataSystemDropdown] : []),
         ],
       },
     ];
@@ -785,7 +876,13 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
 
   const pages = useMemo(
     () => [
-      ...navGroups.flatMap((group) => group.items),
+      ...navGroups.flatMap((group) =>
+        group.items.flatMap((entry) =>
+          Array.isArray(entry)
+            ? [entry]
+            : (entry?.children || []).map((child) => [child.page, child.label, child.icon, child.adminTab || ""]),
+        ),
+      ),
       ["profile", "Profile & Security", UserRound],
     ],
     [navGroups],
@@ -797,15 +894,47 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
     return pages[0]?.[0] || "overview";
   }, [route.page, activeModule, pages]);
 
+  const activeAdminTab = useMemo(() => {
+    if (page !== "admin") return "";
+    const tab = route.adminTab || "users";
+    return tab === "overview" ? "users" : tab;
+  }, [page, route.adminTab]);
+
+  useEffect(() => {
+    navGroups.forEach((group) => {
+      group.items.forEach((entry) => {
+        if (!entry || Array.isArray(entry) || !entry.children) return;
+        const hasActiveChild = entry.children.some((child) =>
+          child.page === "admin"
+            ? page === "admin" && activeAdminTab === child.adminTab
+            : page === child.page,
+        );
+        if (hasActiveChild) {
+          setOpenNavDropdowns((prev) => (prev[entry.id] ? prev : { ...prev, [entry.id]: true }));
+        }
+      });
+    });
+  }, [navGroups, page, activeAdminTab]);
+
+  const toggleNavDropdown = useCallback((dropdownId) => {
+    setOpenNavDropdowns((prev) => ({ ...prev, [dropdownId]: !prev[dropdownId] }));
+  }, []);
+
   const navigateToPage = useCallback(
-    (key, adminTab = "overview") => {
+    (key, adminTab = "users") => {
       route.navigate(pathForPage(key, adminTab));
       setMobileNavOpen(false);
     },
     [route],
   );
 
-  const currentPageLabel = pages.find(([key]) => key === page)?.[1] || moduleLabel;
+  const currentPageLabel = useMemo(() => {
+    if (page === "admin") {
+      const adminMatch = pages.find(([key, , , tab]) => key === "admin" && tab === activeAdminTab);
+      if (adminMatch) return adminMatch[1];
+    }
+    return pages.find(([key]) => key === page)?.[1] || moduleLabel;
+  }, [page, activeAdminTab, pages, moduleLabel]);
 
   return (
     <div className="app-shell">
@@ -835,16 +964,65 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
           {navGroups.map((group) => (
             <div className="nav-group" key={group.label}>
               <div className="nav-group-label">{group.label}</div>
-              {group.items.map(([key, label, Icon]) => (
-                <button
-                  type="button"
-                  key={key}
-                  className={page === key ? "active" : ""}
-                  onClick={() => navigateToPage(key)}
-                >
-                  <Icon size={17} /> {label}
-                </button>
-              ))}
+              {group.items.map((entry) => {
+                if (Array.isArray(entry)) {
+                  const [key, label, Icon] = entry;
+                  return (
+                    <button
+                      type="button"
+                      key={key}
+                      className={page === key ? "active" : ""}
+                      onClick={() => navigateToPage(key)}
+                    >
+                      <Icon size={17} /> <span>{label}</span>
+                    </button>
+                  );
+                }
+
+                const DropdownIcon = entry.icon;
+                const isExpanded = Boolean(openNavDropdowns[entry.id]);
+                const hasActiveChild = entry.children.some((child) =>
+                  child.page === "admin"
+                    ? page === "admin" && activeAdminTab === child.adminTab
+                    : page === child.page,
+                );
+
+                return (
+                  <div className={`nav-dropdown ${isExpanded ? "is-open" : ""}`} key={entry.id}>
+                    <button
+                      type="button"
+                      className={`nav-dropdown-trigger ${hasActiveChild ? "has-active" : ""}`}
+                      aria-expanded={isExpanded}
+                      onClick={() => toggleNavDropdown(entry.id)}
+                    >
+                      <DropdownIcon size={17} />
+                      <span>{entry.label}</span>
+                      <ChevronDown size={15} className="nav-dropdown-chevron" />
+                    </button>
+                    {isExpanded && (
+                      <div className="nav-dropdown-menu">
+                        {entry.children.map((child) => {
+                          const ChildIcon = child.icon;
+                          const isChildActive = child.page === "admin"
+                            ? page === "admin" && activeAdminTab === child.adminTab
+                            : page === child.page;
+                          return (
+                            <button
+                              type="button"
+                              key={child.key}
+                              className={`nav-subitem ${isChildActive ? "active" : ""}`}
+                              onClick={() => navigateToPage(child.page, child.adminTab)}
+                            >
+                              <ChildIcon size={15} />
+                              <span>{child.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ))}
         </nav>
@@ -867,6 +1045,11 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
       </aside>
 
       <main className="content">
+        {activeReads > 0 && (
+          <div className="top-revalidating-track" role="status" aria-live="polite" aria-label="Refreshing records">
+            <div className="top-revalidating-bar" />
+          </div>
+        )}
         <header className="topbar">
           <div>
             <span className="topbar-eyebrow">{moduleLabel} · {selectedYear}{currentSchool?.name ? ` · ${currentSchool.name}` : ""}</span>
@@ -897,6 +1080,17 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
               {canAddAcademicYear && (
                 <button type="button" className="year-add-button" onClick={addAcademicYear} title={`Add academic year ${manualNextYear} for ${currentSchool?.name || "this school"}`}>
                   <Plus size={15} /> Add {manualNextYear}
+                </button>
+              )}
+              {isApprovedSuper && (
+                <button
+                  type="button"
+                  className={gitUpdateStatus?.hasUpdates ? "primary compact-button" : "year-add-button"}
+                  onClick={() => setGitUpdateModalOpen(true)}
+                  title="Check Git updates and pull new updates into the system"
+                >
+                  {gitUpdateStatus?.hasUpdates ? <Download size={15} /> : <RefreshCw size={15} />}
+                  {gitUpdateStatus?.hasUpdates ? `Update (${gitUpdateStatus.behindCount})` : "Update"}
                 </button>
               )}
             </div>
@@ -1003,7 +1197,7 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
               isSuper={isSuper}
               activeYear={selectedYear}
               availableYears={availableYears}
-              adminTab={route.adminTab || "overview"}
+              adminTab={activeAdminTab || "users"}
               onNavigateTab={(tabKey) => route.navigate(pathForAdminTab(tabKey))}
             />
           )}
@@ -1098,6 +1292,15 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
             )}
           </div>
         </Modal>
+      )}
+      {isApprovedSuper && (
+        <GitUpdateModal
+          isOpen={gitUpdateModalOpen}
+          onClose={() => setGitUpdateModalOpen(false)}
+          profile={profile}
+          initialStatus={gitUpdateStatus}
+          onStatusChange={setGitUpdateStatus}
+        />
       )}
     </div>
   );

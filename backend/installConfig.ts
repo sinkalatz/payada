@@ -14,6 +14,15 @@ export interface FirebaseWebConfig {
   appId?: string;
 }
 
+export interface BackupDbTarget {
+  provider: DbProvider;
+  connectionUrl?: string;
+  ssl?: boolean;
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  firebaseConfig?: FirebaseWebConfig | null;
+}
+
 export interface RuntimeInstallConfig {
   installed: boolean;
   provider: DbProvider;
@@ -22,6 +31,7 @@ export interface RuntimeInstallConfig {
   supabaseUrl?: string;
   supabaseAnonKey?: string;
   firebaseConfig?: FirebaseWebConfig | null;
+  backupDatabases?: BackupDbTarget[];
   googleClientId?: string;
   allowedOrigins?: string[];
   installedAt?: string;
@@ -297,6 +307,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       ssl: false,
       googleClientId: envGoogleClientId || stored?.googleClientId || "",
       firebaseConfig: stored?.firebaseConfig || null,
+      backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -310,6 +321,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       ssl: stored?.ssl ?? false,
       googleClientId: envGoogleClientId || stored?.googleClientId || "",
       firebaseConfig: stored?.firebaseConfig || null,
+      backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -332,6 +344,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       supabaseAnonKey: stored?.supabaseAnonKey || "",
       googleClientId: envGoogleClientId || stored?.googleClientId || "",
       firebaseConfig: stored?.firebaseConfig || null,
+      backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -340,6 +353,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
   if (stored) {
     return {
       ...stored,
+      backupDatabases: Array.isArray(stored.backupDatabases) ? stored.backupDatabases : [],
       googleClientId: envGoogleClientId || stored.googleClientId || "",
     };
   }
@@ -349,7 +363,28 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
     provider: envProviderRaw ? normalizeDbProvider(envProviderRaw) : "none",
     googleClientId: envGoogleClientId || "",
     firebaseConfig: null,
+    backupDatabases: [],
   };
+}
+
+function sanitizeBackupDatabases(rawList: unknown): BackupDbTarget[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: BackupDbTarget[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as BackupDbTarget;
+    const provider = normalizeDbProvider(raw.provider);
+    if (provider === "none") continue;
+    out.push({
+      provider,
+      connectionUrl: raw.connectionUrl ? String(raw.connectionUrl).trim() : undefined,
+      ssl: raw.ssl !== undefined ? Boolean(raw.ssl) : undefined,
+      supabaseUrl: raw.supabaseUrl ? String(raw.supabaseUrl).trim() : undefined,
+      supabaseAnonKey: raw.supabaseAnonKey ? String(raw.supabaseAnonKey).trim() : undefined,
+      firebaseConfig: raw.firebaseConfig || null,
+    });
+  }
+  return out;
 }
 
 export function saveRuntimeInstallConfig(next: RuntimeInstallConfig): RuntimeInstallConfig {
@@ -361,6 +396,7 @@ export function saveRuntimeInstallConfig(next: RuntimeInstallConfig): RuntimeIns
     supabaseUrl: next.supabaseUrl ? String(next.supabaseUrl).trim() : undefined,
     supabaseAnonKey: next.supabaseAnonKey ? String(next.supabaseAnonKey).trim() : undefined,
     firebaseConfig: next.firebaseConfig || null,
+    backupDatabases: sanitizeBackupDatabases(next.backupDatabases),
     googleClientId: next.googleClientId ? String(next.googleClientId).trim() : "",
     allowedOrigins: Array.isArray(next.allowedOrigins)
       ? [...new Set(next.allowedOrigins.map((o) => String(o || "").trim().replace(/\/+$/, "")).filter(Boolean))]
@@ -390,6 +426,51 @@ export function getPublicInstallInfo(cfg = loadRuntimeInstallConfig()) {
   };
 }
 
+const DB_PROVIDER_LABEL_MAP: Record<DbProvider, string> = {
+  neon: "Neon Serverless PostgreSQL",
+  supabase: "Supabase Managed PostgreSQL",
+  postgres: "PostgreSQL Server",
+  mysql: "MySQL / MariaDB Server",
+  sqlite: "Local SQLite File Database",
+  firebase: "Google Firebase Cloud Firestore",
+  none: "Not Configured",
+};
+
+function formatDbTargetSummary(
+  provider: DbProvider,
+  connectionUrl?: string,
+  firebaseConfig?: FirebaseWebConfig | null,
+): string {
+  if (provider === "firebase") {
+    return firebaseConfig?.projectId
+      ? `Firebase Project: ${firebaseConfig.projectId}`
+      : "Firebase project";
+  }
+  if (provider === "sqlite" && connectionUrl) {
+    try {
+      const fullPath = extractSqlitePathFromUrl(connectionUrl);
+      const rel = path.relative(RUNTIME_DIR, fullPath);
+      return rel && !rel.startsWith("..") ? rel : fullPath;
+    } catch {
+      return connectionUrl;
+    }
+  }
+  if (connectionUrl) {
+    try {
+      const normalized = connectionUrl
+        .replace(/^mysql2:\/\//i, "mysql://")
+        .replace(/^postgres:\/\//i, "postgresql://");
+      const parsed = new URL(normalized);
+      const dbName = parsed.pathname.replace(/^\/+/, "") || "(default)";
+      const hostPort = `${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`;
+      return `${hostPort}/${dbName}`;
+    } catch {
+      return `${provider} connection`;
+    }
+  }
+  return "Not configured";
+}
+
 export function getPrimaryDbDisplayInfo(cfg = loadRuntimeInstallConfig()): {
   provider: DbProvider;
   label: string;
@@ -397,16 +478,7 @@ export function getPrimaryDbDisplayInfo(cfg = loadRuntimeInstallConfig()): {
   targetSummary: string;
 } {
   const provider = cfg.provider;
-  const labelMap: Record<DbProvider, string> = {
-    neon: "Neon Serverless PostgreSQL",
-    supabase: "Supabase Managed PostgreSQL",
-    postgres: "PostgreSQL Server",
-    mysql: "MySQL / MariaDB Server",
-    sqlite: "Local SQLite File Database",
-    firebase: "Google Firebase Cloud Firestore",
-    none: "Not Configured",
-  };
-  const label = labelMap[provider] || "Database";
+  const label = DB_PROVIDER_LABEL_MAP[provider] || "Database";
   const roleLabel =
     provider === "sqlite"
       ? "Local Primary Database"
@@ -416,34 +488,28 @@ export function getPrimaryDbDisplayInfo(cfg = loadRuntimeInstallConfig()): {
           ? "Unconfigured"
           : "Primary SQL Database";
 
-  let targetSummary = "Not configured";
-  if (provider === "firebase") {
-    targetSummary = cfg.firebaseConfig?.projectId
-      ? `Firebase Project: ${cfg.firebaseConfig.projectId}`
-      : "Firebase project";
-  } else if (provider === "sqlite" && cfg.connectionUrl) {
-    try {
-      const fullPath = extractSqlitePathFromUrl(cfg.connectionUrl);
-      const rel = path.relative(RUNTIME_DIR, fullPath);
-      targetSummary = rel && !rel.startsWith("..") ? rel : fullPath;
-    } catch {
-      targetSummary = cfg.connectionUrl;
-    }
-  } else if (cfg.connectionUrl) {
-    try {
-      const normalized = cfg.connectionUrl
-        .replace(/^mysql2:\/\//i, "mysql://")
-        .replace(/^postgres:\/\//i, "postgresql://");
-      const parsed = new URL(normalized);
-      const dbName = parsed.pathname.replace(/^\/+/, "") || "(default)";
-      const hostPort = `${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`;
-      targetSummary = `${hostPort}/${dbName}`;
-    } catch {
-      targetSummary = `${provider} connection`;
-    }
-  }
-
+  const targetSummary = formatDbTargetSummary(provider, cfg.connectionUrl, cfg.firebaseConfig);
   return { provider, label, roleLabel, targetSummary };
+}
+
+export function getBackupDbDisplayList(cfg = loadRuntimeInstallConfig()): Array<{
+  provider: DbProvider;
+  label: string;
+  roleLabel: string;
+  targetSummary: string;
+}> {
+  const list = Array.isArray(cfg.backupDatabases) ? cfg.backupDatabases : [];
+  return list
+    .filter((entry) => entry && normalizeDbProvider(entry.provider) !== "none")
+    .map((entry) => {
+      const provider = normalizeDbProvider(entry.provider);
+      return {
+        provider,
+        label: DB_PROVIDER_LABEL_MAP[provider] || "Backup Database",
+        roleLabel: "Backup Database",
+        targetSummary: formatDbTargetSummary(provider, entry.connectionUrl, entry.firebaseConfig),
+      };
+    });
 }
 
 export function hashPassword(password: string): string {

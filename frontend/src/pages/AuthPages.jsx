@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowRight, BadgeDollarSign, Check, CircleDollarSign, Download, FileDown, GraduationCap, KeyRound, LogOut, Server, ShieldCheck, TrendingUp, UsersRound } from "lucide-react";
+import { ArrowRight, BadgeDollarSign, Check, CircleDollarSign, Download, GraduationCap, KeyRound, LogOut, Server, ShieldCheck, TrendingUp, UsersRound } from "lucide-react";
 import { GoogleAuthProvider, createUserWithEmailAndPassword, deleteUser, signInWithCredential, signInWithEmailAndPassword, signInWithPopup, updateProfile } from "firebase/auth";
 import {
   collection,
@@ -28,7 +28,6 @@ import {
   TOKEN_WINDOW_MS,
   BOOTSTRAP_SETTINGS_ID,
   currentYear,
-  downloadDeploySystemZipFile,
   canAccessPayrollModule,
   tokenDeadline,
   parseTimestampMs,
@@ -40,22 +39,6 @@ import {
 
 export function ModuleChooser({ user, profile, onChoose }) {
   const canUsePayroll = canAccessPayrollModule(profile);
-  const isSuper = profile.role === "super_admin";
-  const [downloadingSystemZip, setDownloadingSystemZip] = useState(false);
-  const [zipError, setZipError] = useState("");
-
-  async function handleDownloadSystemZip() {
-    if (downloadingSystemZip) return;
-    setDownloadingSystemZip(true);
-    setZipError("");
-    try {
-      await downloadDeploySystemZipFile();
-    } catch (err) {
-      setZipError(err?.message || "Failed to download system ZIP.");
-    } finally {
-      setDownloadingSystemZip(false);
-    }
-  }
 
   const options = [
     {
@@ -87,22 +70,9 @@ export function ModuleChooser({ user, profile, onChoose }) {
             </div>
           </div>
           <div className="row-actions" style={{ flexWrap: "wrap", gap: 8 }}>
-            {isSuper && (
-              <button
-                type="button"
-                className="action-button secondary-button"
-                onClick={handleDownloadSystemZip}
-                disabled={downloadingSystemZip}
-                title="Download standalone deployable system package (school-fees-server.zip)"
-              >
-                {downloadingSystemZip ? <Loader small /> : <FileDown size={17} />}
-                {downloadingSystemZip ? "Preparing ZIP..." : "Download System ZIP"}
-              </button>
-            )}
             <button className="action-button secondary-button" onClick={() => logoutUser("manual")}><LogOut size={17} /> Sign out</button>
           </div>
         </header>
-        {zipError && <p className="error" style={{ marginBottom: 12 }}>{zipError}</p>}
         <div className="module-choice-grid">
           {options.map(({ key, title, description, Icon, enabled }) => (
             <button

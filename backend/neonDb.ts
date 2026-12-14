@@ -5,10 +5,12 @@ import mysql, { type Pool as MysqlPool, type PoolConnection as MysqlPoolConnecti
 import { type Database as SqlJsDatabase, type SqlValue } from "sql.js";
 import {
   extractSqlitePathFromUrl,
+  getBackupDbDisplayList,
   getPrimaryDbDisplayInfo,
   isLocalDatabaseUrl,
   loadRuntimeInstallConfig,
   resolveSslPreference,
+  type BackupDbTarget,
   type DbProvider,
 } from "./installConfig.ts";
 import {
@@ -41,6 +43,7 @@ import {
   getMirrorOutboxItems,
   getMirrorStateMap,
   getMirrorSyncStats,
+  getSqliteBackupFilePath,
   getSqliteMirrorDb,
   mirrorCountCollectionRows,
   mirrorGetAllCollections,
@@ -100,9 +103,14 @@ declare global {
   var _bgFlushPromise: Promise<void> | undefined;
   var _bgFlushPendingAgain: boolean | undefined;
   var _inFlightOutboxByCollection: Map<string, SyncOutboxItem[]> | undefined;
+  var _extraPgPools: Map<string, Pool> | undefined;
+  var _extraMysqlPools: Map<string, MysqlPool> | undefined;
+  var _extraSqliteDbs: Map<string, SqlJsDatabase> | undefined;
+  var _extraSchemaPromises: Map<string, Promise<void>> | undefined;
 }
 
 let sqliteTxQueue: Promise<unknown> = Promise.resolve();
+let extraBackupReplicationQueue: Promise<unknown> = Promise.resolve();
 
 export function setSyncChangeNotifier(cb: ((collections: string[]) => void) | undefined): void {
   global._syncNotifyCallback = cb;
@@ -614,6 +622,31 @@ export function resetSqlPoolCache(): void {
     }
     global._sqliteDb = undefined;
   }
+  if (global._extraPgPools) {
+    for (const pool of global._extraPgPools.values()) {
+      pool.end().catch(() => {});
+    }
+    global._extraPgPools.clear();
+  }
+  if (global._extraMysqlPools) {
+    for (const pool of global._extraMysqlPools.values()) {
+      pool.end().catch(() => {});
+    }
+    global._extraMysqlPools.clear();
+  }
+  if (global._extraSqliteDbs) {
+    for (const [dbPath, db] of global._extraSqliteDbs.entries()) {
+      flushPendingSqlitePersistsSync(dbPath);
+      cancelPendingSqlitePersist(dbPath);
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    global._extraSqliteDbs.clear();
+  }
+  global._extraSchemaPromises?.clear();
   global._pgPoolKey = undefined;
   global._mysqlPoolKey = undefined;
   global._sqliteDbPath = undefined;
@@ -800,6 +833,7 @@ async function probeSqlOnce(
   connectionUrl: string,
   useSsl: boolean,
   timeoutMs = 15000,
+  skipTableAndUserProbe = false,
 ): Promise<{
   latencyMs: number;
   existingTables: number;
@@ -819,6 +853,15 @@ async function probeSqlOnce(
       connRef = conn;
       try {
         await conn.query("SELECT 1");
+        if (skipTableAndUserProbe) {
+          return {
+            latencyMs: Date.now() - started,
+            existingTables: 0,
+            hasExistingUsers: false,
+            existingSuperAdminCount: 0,
+            existingSuperAdminHints: [],
+          };
+        }
         await conn.query("CREATE TEMPORARY TABLE _sfm_install_probe (id INT)");
         await conn.query("DROP TEMPORARY TABLE _sfm_install_probe");
         const [tablesRows] = await conn.query(
@@ -894,6 +937,15 @@ async function probeSqlOnce(
   const runPgProbe = async () => {
     try {
       await tempPool.query("SELECT 1");
+      if (skipTableAndUserProbe) {
+        return {
+          latencyMs: Date.now() - started,
+          existingTables: 0,
+          hasExistingUsers: false,
+          existingSuperAdminCount: 0,
+          existingSuperAdminHints: [],
+        };
+      }
       await tempPool.query("CREATE TEMP TABLE _sfm_install_probe (id INT)");
       await tempPool.query("DROP TABLE _sfm_install_probe");
       const tablesRes = await tempPool.query(
@@ -959,6 +1011,7 @@ export async function testSqlConnection(input: {
   provider: DbProvider;
   connectionUrl: string;
   ssl?: boolean;
+  skipTableAndUserProbe?: boolean;
 }): Promise<{
   ok: true;
   latencyMs: number;
@@ -980,6 +1033,22 @@ export async function testSqlConnection(input: {
     const tempDb = existingBuf && existingBuf.length > 0 ? new SQL.Database(existingBuf) : new SQL.Database();
     try {
       tempDb.exec("SELECT 1;");
+      if (input.skipTableAndUserProbe) {
+        if (!fileExisted) {
+          persistSqliteDb(tempDb, dbPath, { immediate: true });
+        }
+        return {
+          ok: true,
+          latencyMs: Date.now() - started,
+          existingTables: 0,
+          hasExistingUsers: false,
+          existingSuperAdminCount: 0,
+          existingSuperAdminHints: [],
+          effectiveConnectionUrl: `sqlite:${dbPath}`,
+          effectiveSsl: false,
+          databaseCreated: !fileExisted,
+        };
+      }
       tempDb.exec("CREATE TEMP TABLE _sfm_install_probe (id INTEGER);");
       tempDb.exec("DROP TABLE _sfm_install_probe;");
       const tablesRows = sqliteQueryAll(
@@ -1055,7 +1124,13 @@ export async function testSqlConnection(input: {
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
     try {
-      const res = await probeSqlOnce(input.provider, candidate.url, candidate.ssl, probeTimeoutMs);
+      const res = await probeSqlOnce(
+        input.provider,
+        candidate.url,
+        candidate.ssl,
+        probeTimeoutMs,
+        Boolean(input.skipTableAndUserProbe),
+      );
       return {
         ok: true,
         ...res,
@@ -1074,7 +1149,13 @@ export async function testSqlConnection(input: {
       if (isMissingLocalDb) {
         const created = await ensureLocalDatabaseExists(input.provider, candidate.url, candidate.ssl).catch(() => false);
         if (created) {
-          const res = await probeSqlOnce(input.provider, candidate.url, candidate.ssl, probeTimeoutMs);
+          const res = await probeSqlOnce(
+            input.provider,
+            candidate.url,
+            candidate.ssl,
+            probeTimeoutMs,
+            Boolean(input.skipTableAndUserProbe),
+          );
           return {
             ok: true,
             ...res,
@@ -1847,7 +1928,9 @@ export async function runInSqlTransaction<T>(fn: (tx: SqlTxContext) => Promise<T
     }, { queueOutbox: true });
 
   if (!isSqlMode() || global._primaryFailoverActive) {
-    return executeMirrorFailoverTx();
+    const failoverRes = await executeMirrorFailoverTx();
+    scheduleExtraSqlBackupReplicationFromMirrorQueueFallback();
+    return failoverRes;
   }
 
   try {
@@ -1860,6 +1943,7 @@ export async function runInSqlTransaction<T>(fn: (tx: SqlTxContext) => Promise<T
         last_primary_ok_at: new Date().toISOString(),
         last_sync_at: new Date().toISOString(),
       }).catch(() => {});
+      scheduleExtraSqlBackupReplication(mirrorOps);
     }
     return result;
   } catch (err) {
@@ -2267,6 +2351,7 @@ export async function runFastSqlWriteBatch(
   }
 
   const results: Array<{ docId: string; data: Record<string, unknown> | null }> = [];
+  const extraOps: MirrorOp[] = [];
   const touched = new Set<string>();
   const shouldQueueOutbox = isSqlMode();
 
@@ -2279,6 +2364,7 @@ export async function runFastSqlWriteBatch(
           if (shouldQueueOutbox) {
             queueOp({ op: "delete", collectionName: item.collectionName, docId: item.docId });
           }
+          extraOps.push({ op: "delete", collectionName: item.collectionName, docId: item.docId });
           results.push({ docId: item.docId, data: null });
         } else {
           const mode = item.op === "create" ? "set" : item.op;
@@ -2292,6 +2378,7 @@ export async function runFastSqlWriteBatch(
           if (shouldQueueOutbox) {
             queueOp({ op: "upsert", collectionName: item.collectionName, docId: item.docId, data: finalData });
           }
+          extraOps.push({ op: "upsert", collectionName: item.collectionName, docId: item.docId, data: finalData });
           results.push({ docId: item.docId, data: finalData });
         }
       }
@@ -2301,6 +2388,9 @@ export async function runFastSqlWriteBatch(
 
   if (shouldQueueOutbox) {
     scheduleBackgroundPrimaryFlush();
+  }
+  if (extraOps.length > 0) {
+    scheduleExtraSqlBackupReplication(extraOps);
   }
 
   return { results, touchedCollections: [...touched] };
@@ -3095,9 +3185,321 @@ export async function syncPrimaryAndMirror(options: {
   });
 }
 
+function getExtraSqlBackupTargets(): BackupDbTarget[] {
+  const cfg = loadRuntimeInstallConfig();
+  const list = Array.isArray(cfg.backupDatabases) ? cfg.backupDatabases : [];
+  if (list.length === 0) return [];
+  const mirrorPath = path.resolve(getSqliteBackupFilePath());
+  const primarySqlitePath =
+    cfg.provider === "sqlite" && cfg.connectionUrl
+      ? path.resolve(extractSqlitePathFromUrl(cfg.connectionUrl))
+      : "";
+  const seenKeys = new Set<string>();
+  const valid: BackupDbTarget[] = [];
+  for (const item of list) {
+    if (!item || item.provider === "none" || item.provider === "firebase") continue;
+    const url = String(item.connectionUrl || "").trim();
+    if (!url) continue;
+    if (item.provider === "sqlite") {
+      const targetPath = path.resolve(extractSqlitePathFromUrl(url));
+      if (targetPath === mirrorPath || (primarySqlitePath && targetPath === primarySqlitePath)) {
+        continue;
+      }
+      const key = `sqlite::${targetPath}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      valid.push({ ...item, connectionUrl: `sqlite:${targetPath}` });
+    } else {
+      if (item.provider === cfg.provider && url === String(cfg.connectionUrl || "").trim()) {
+        continue;
+      }
+      const key = `${item.provider}::${url}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      valid.push(item);
+    }
+  }
+  return valid;
+}
+
+function getExtraPgPool(target: BackupDbTarget): Pool | null {
+  const url = String(target.connectionUrl || "").trim();
+  if (!url || target.provider === "mysql" || target.provider === "sqlite" || target.provider === "firebase") return null;
+  const useSsl = resolveSslPreference(url, target.ssl);
+  const key = `${target.provider}::${url}::${useSsl ? "ssl" : "plain"}`;
+  if (!global._extraPgPools) global._extraPgPools = new Map();
+  let pool = global._extraPgPools.get(key);
+  if (!pool) {
+    pool = new Pool({
+      connectionString: url,
+      max: 4,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+      statement_timeout: 20000,
+      ssl: useSsl ? { rejectUnauthorized: false } : false,
+    });
+    pool.on("error", () => {});
+    global._extraPgPools.set(key, pool);
+  }
+  return pool;
+}
+
+function getExtraMysqlPool(target: BackupDbTarget): MysqlPool | null {
+  const url = String(target.connectionUrl || "").trim();
+  if (!url || target.provider !== "mysql") return null;
+  const useSsl = resolveSslPreference(url, target.ssl);
+  const key = `mysql::${url}::${useSsl ? "ssl" : "plain"}`;
+  if (!global._extraMysqlPools) global._extraMysqlPools = new Map();
+  let pool = global._extraMysqlPools.get(key);
+  if (!pool) {
+    pool = mysql.createPool({
+      uri: url,
+      waitForConnections: true,
+      connectionLimit: 4,
+      connectTimeout: 10000,
+      ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    });
+    global._extraMysqlPools.set(key, pool);
+  }
+  return pool;
+}
+
+async function getExtraSqliteDb(target: BackupDbTarget): Promise<{ db: SqlJsDatabase; dbPath: string } | null> {
+  if (target.provider !== "sqlite" || !target.connectionUrl) return null;
+  const dbPath = extractSqlitePathFromUrl(target.connectionUrl);
+  if (!global._extraSqliteDbs) global._extraSqliteDbs = new Map();
+  let db = global._extraSqliteDbs.get(dbPath);
+  if (!db) {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const SQL = await getSqlJsEngine();
+    const existing = fs.existsSync(dbPath) ? fs.readFileSync(dbPath) : undefined;
+    db = existing && existing.length > 0 ? new SQL.Database(existing) : new SQL.Database();
+    global._extraSqliteDbs.set(dbPath, db);
+  }
+  return { db, dbPath };
+}
+
+async function ensureExtraBackupDbSchema(target: BackupDbTarget): Promise<void> {
+  const key = `${target.provider}::${target.connectionUrl || ""}`;
+  if (!global._extraSchemaPromises) global._extraSchemaPromises = new Map();
+  let pending = global._extraSchemaPromises.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const allStatements = splitSqlStatements(getSchemaSql(target.provider));
+      const indexStatements = allStatements.filter((s) => /^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(s));
+      const nonIndexStatements = allStatements.filter((s) => !/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(s));
+
+      if (target.provider === "sqlite") {
+        const res = await getExtraSqliteDb(target);
+        if (!res) return;
+        for (const stmt of nonIndexStatements) res.db.run(stmt);
+        await migrateExistingTableColumns("sqlite", { sqliteDb: res.db, sqlitePath: res.dbPath });
+        for (const stmt of indexStatements) {
+          try {
+            res.db.run(stmt);
+          } catch {
+            // ignore duplicate index
+          }
+        }
+        persistSqliteDb(res.db, res.dbPath);
+      } else if (target.provider === "mysql") {
+        const pool = getExtraMysqlPool(target);
+        if (!pool) return;
+        for (const stmt of nonIndexStatements) await pool.query(stmt);
+        await migrateExistingTableColumns("mysql", { mysqlPool: pool });
+        for (const stmt of indexStatements) await pool.query(stmt).catch(() => {});
+      } else {
+        const pool = getExtraPgPool(target);
+        if (!pool) return;
+        if (nonIndexStatements.length > 0) {
+          try {
+            await pool.query(`${nonIndexStatements.join(";\n")};`);
+          } catch {
+            for (const stmt of nonIndexStatements) await pool.query(stmt);
+          }
+        }
+        await migrateExistingTableColumns(target.provider, { pgPool: pool });
+        for (const stmt of indexStatements) await pool.query(stmt).catch(() => {});
+      }
+    })().catch((err) => {
+      global._extraSchemaPromises?.delete(key);
+      throw err;
+    });
+    global._extraSchemaPromises.set(key, pending);
+  }
+  await pending;
+}
+
+async function applyOpsToExtraBackupTarget(target: BackupDbTarget, ops: MirrorOp[]): Promise<void> {
+  if (!ops.length) return;
+  await ensureExtraBackupDbSchema(target);
+
+  if (target.provider === "sqlite") {
+    const res = await getExtraSqliteDb(target);
+    if (!res) return;
+    res.db.run("BEGIN IMMEDIATE;");
+    try {
+      const tx: SqlTxContext = { dialect: "sqlite", sqliteDb: res.db };
+      for (const op of ops) {
+        if (op.op === "upsert") {
+          upsertRowIntoSqliteDb(res.db, op.collectionName, op.docId, op.data, "set");
+        } else if (op.op === "delete") {
+          await deleteDocumentWithTx(tx, op.collectionName, op.docId);
+        } else if (op.op === "delete_collection") {
+          await deleteCollectionRowsWithTx(tx, op.collectionName, op.preserveIds || []);
+        }
+      }
+      res.db.run("COMMIT;");
+      persistSqliteDb(res.db, res.dbPath);
+    } catch (err) {
+      try {
+        res.db.run("ROLLBACK;");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+    return;
+  }
+
+  if (target.provider === "mysql") {
+    const pool = getExtraMysqlPool(target);
+    if (!pool) return;
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const tx: SqlTxContext = { dialect: "mysql", mysqlConn: conn };
+      let pendingUpserts = new Map<string, Array<{ docId: string; data: Record<string, unknown> }>>();
+      const flushUpserts = async () => {
+        for (const [colName, items] of pendingUpserts.entries()) {
+          if (items.length > 0) await upsertBatchDirectWithTx(tx, colName, items);
+        }
+        pendingUpserts = new Map();
+      };
+      for (const op of ops) {
+        if (op.op === "upsert") {
+          const arr = pendingUpserts.get(op.collectionName) || [];
+          arr.push({ docId: op.docId, data: op.data });
+          pendingUpserts.set(op.collectionName, arr);
+        } else {
+          await flushUpserts();
+          if (op.op === "delete") await deleteDocumentWithTx(tx, op.collectionName, op.docId);
+          else if (op.op === "delete_collection") {
+            await deleteCollectionRowsWithTx(tx, op.collectionName, op.preserveIds || []);
+          }
+        }
+      }
+      await flushUpserts();
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+    return;
+  }
+
+  const pool = getExtraPgPool(target);
+  if (!pool) return;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const tx: SqlTxContext = { dialect: "pg", pgClient: client };
+    let pendingUpserts = new Map<string, Array<{ docId: string; data: Record<string, unknown> }>>();
+    const flushUpserts = async () => {
+      for (const [colName, items] of pendingUpserts.entries()) {
+        if (items.length > 0) await upsertBatchDirectWithTx(tx, colName, items);
+      }
+      pendingUpserts = new Map();
+    };
+    for (const op of ops) {
+      if (op.op === "upsert") {
+        const arr = pendingUpserts.get(op.collectionName) || [];
+        arr.push({ docId: op.docId, data: op.data });
+        pendingUpserts.set(op.collectionName, arr);
+      } else {
+        await flushUpserts();
+        if (op.op === "delete") await deleteDocumentWithTx(tx, op.collectionName, op.docId);
+        else if (op.op === "delete_collection") {
+          await deleteCollectionRowsWithTx(tx, op.collectionName, op.preserveIds || []);
+        }
+      }
+    }
+    await flushUpserts();
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export function scheduleExtraSqlBackupReplication(ops: MirrorOp[]): void {
+  if (!ops || ops.length === 0) return;
+  const targets = getExtraSqlBackupTargets();
+  if (targets.length === 0) return;
+  const opsCopy = [...ops];
+  const run = async () => {
+    await Promise.allSettled(
+      targets.map((target) =>
+        applyOpsToExtraBackupTarget(target, opsCopy).catch((err) => {
+          console.warn(
+            `[Backup Replication] Secondary backup (${target.provider}) sync skipped:`,
+            err instanceof Error ? err.message : err,
+          );
+        }),
+      ),
+    );
+  };
+  const next = extraBackupReplicationQueue.then(run, run);
+  extraBackupReplicationQueue = next.catch(() => undefined);
+}
+
+function scheduleExtraSqlBackupReplicationFromMirrorQueueFallback(): void {
+  // No-op when failover already wrote to mirror; sync will seed secondary backups when recovered.
+}
+
+export async function seedExtraSqlBackupDatabases(): Promise<void> {
+  const targets = getExtraSqlBackupTargets();
+  if (targets.length === 0) return;
+  const cfg = loadRuntimeInstallConfig();
+  let snapshot: Record<string, Array<{ id: string; data: Record<string, unknown> }>> = {};
+  try {
+    if (isSqlMode() && cfg.provider !== "firebase" && !global._primaryFailoverActive) {
+      await ensurePrimarySchemaOnly();
+      snapshot = await getPrimarySnapshot();
+    } else {
+      await getSqliteMirrorDb();
+      snapshot = await mirrorGetAllCollections();
+    }
+  } catch {
+    await getSqliteMirrorDb().catch(() => {});
+    snapshot = await mirrorGetAllCollections().catch(() => ({}));
+  }
+
+  const seedOps: MirrorOp[] = [];
+  for (const [collectionName, rows] of Object.entries(snapshot)) {
+    if (!COLLECTION_TABLE_MAP[collectionName] || !Array.isArray(rows)) continue;
+    for (const row of rows) {
+      seedOps.push({ op: "upsert", collectionName, docId: row.id, data: row.data });
+    }
+  }
+  await Promise.allSettled(
+    targets.map(async (target) => {
+      await ensureExtraBackupDbSchema(target);
+      if (seedOps.length > 0) {
+        await applyOpsToExtraBackupTarget(target, seedOps);
+      }
+    }),
+  );
+}
+
 export async function getFullMirrorSyncStatus() {
   const cfg = loadRuntimeInstallConfig();
   const primaryDisplay = getPrimaryDbDisplayInfo(cfg);
+  const backupDatabases = getBackupDbDisplayList(cfg);
   const stats = await getMirrorSyncStats();
   const states = await getMirrorStateMap();
   const relBackup = path.relative(process.cwd(), stats.backupPath);
@@ -3109,6 +3511,7 @@ export async function getFullMirrorSyncStatus() {
     primaryLabel: primaryDisplay.label,
     primaryRole: primaryDisplay.roleLabel,
     primaryTarget: primaryDisplay.targetSummary,
+    backupDatabases,
     backupLabel: "Local SQLite Backup & Failover",
     backupRelativePath,
     firestoreSyncConfigured: Boolean(cfg.firebaseConfig?.apiKey && cfg.firebaseConfig?.projectId),

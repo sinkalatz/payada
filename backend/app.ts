@@ -18,6 +18,7 @@ import {
   verifyDeployDownloadTicket,
   verifyPassword,
   verifySessionToken,
+  type BackupDbTarget,
   type DbProvider,
   type FirebaseWebConfig,
 } from "./installConfig.ts";
@@ -45,6 +46,8 @@ import {
   resetMirrorOnDatabaseSwitch,
   runFastSqlWriteBatch,
   runInSqlTransaction,
+  scheduleExtraSqlBackupReplication,
+  seedExtraSqlBackupDatabases,
   setSyncChangeNotifier,
   setSyncProgressNotifier,
   startBackgroundSyncLoop,
@@ -75,6 +78,7 @@ import {
   type MirrorOp,
 } from "./sqliteMirror.ts";
 import { generateMigrationSql } from "./migrationSql.ts";
+import { getGitUpdateStatus, pullGitUpdates } from "./gitUpdater.ts";
 
 function getFirebaseAdminAuth(projectId?: string) {
   const targetProject = String(
@@ -1354,6 +1358,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         provider: "none",
         googleClientId: currentCfg.googleClientId || "",
         firebaseConfig: currentCfg.firebaseConfig || null,
+        backupDatabases: [],
         allowedOrigins: currentCfg.allowedOrigins,
       });
       await resetMirrorOnDatabaseSwitch();
@@ -1394,9 +1399,16 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
 
     let tempRuntimeSaved = false;
     try {
-      const provider: DbProvider = normalizeDbProvider(req.body?.provider);
+      const hasMultiSelection = Array.isArray(req.body?.backupDatabases) && req.body.backupDatabases.length > 0;
+      const explicitDefault = req.body?.defaultProvider !== undefined ? normalizeDbProvider(req.body.defaultProvider) : "none";
+      const provider: DbProvider =
+        explicitDefault !== "none" ? explicitDefault : normalizeDbProvider(req.body?.provider);
       if (provider === "none") {
-        throw new Error("Select a valid database engine and test connection before installing.");
+        throw new Error(
+          hasMultiSelection
+            ? "Multiple databases were selected. Choose which database is the Default (Primary) database before installing."
+            : "Select a valid database engine and test connection before installing.",
+        );
       }
       const googleClientId = String(req.body?.googleClientId || "").trim();
       let firebaseConfig: FirebaseWebConfig | null = null;
@@ -1406,6 +1418,59 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       let ssl: boolean | undefined;
       const supabaseUrl = String(req.body?.supabaseUrl || "").trim() || undefined;
       const supabaseAnonKey = String(req.body?.supabaseAnonKey || "").trim() || undefined;
+
+      const rawBackupInputs = Array.isArray(req.body?.backupDatabases) ? req.body.backupDatabases : [];
+      const validatedBackupDbs: BackupDbTarget[] = [];
+
+      for (const rawItem of rawBackupInputs) {
+        if (!rawItem || typeof rawItem !== "object") continue;
+        const item = rawItem as Record<string, unknown>;
+        const bProvider = normalizeDbProvider(item.provider);
+        if (bProvider === "none") continue;
+        if (bProvider === provider) {
+          throw new Error(`Backup database (${bProvider}) cannot be the same engine as the Default database (${provider}).`);
+        }
+        if (validatedBackupDbs.some((existing) => existing.provider === bProvider)) {
+          throw new Error(`Duplicate backup database engine (${bProvider}) selected.`);
+        }
+        if (bProvider === "firebase") {
+          const bFbCfg = validateFirebaseConfigInput(item.firebaseConfig);
+          const bFbLive = await verifyFirebaseLiveConfig(bFbCfg);
+          if (!firebaseConfig) {
+            firebaseConfig = bFbCfg;
+            firebaseLive = bFbLive;
+          }
+          validatedBackupDbs.push({
+            provider: "firebase",
+            firebaseConfig: bFbCfg,
+          });
+        } else {
+          const bSsl = item.ssl !== undefined ? Boolean(item.ssl) : undefined;
+          const bRawUrl = buildSqlConnectionUrl({
+            provider: bProvider,
+            connectionUrl: String(item.sqlitePath || item.connectionUrl || ""),
+            host: String(item.host || ""),
+            port: item.port as string | number | undefined,
+            database: String(item.database || ""),
+            username: String(item.username || ""),
+            password: String(item.password || ""),
+            ssl: bSsl,
+          });
+          const bProbe = await testSqlConnection({
+            provider: bProvider,
+            connectionUrl: bRawUrl,
+            ssl: bSsl,
+            skipTableAndUserProbe: true,
+          });
+          validatedBackupDbs.push({
+            provider: bProvider,
+            connectionUrl: bProbe.effectiveConnectionUrl,
+            ssl: bProbe.effectiveSsl,
+            supabaseUrl: bProvider === "supabase" ? String(item.supabaseUrl || "").trim() || undefined : undefined,
+            supabaseAnonKey: bProvider === "supabase" ? String(item.supabaseAnonKey || "").trim() || undefined : undefined,
+          });
+        }
+      }
 
       if (provider === "firebase") {
         firebaseConfig = validateFirebaseConfigInput(req.body?.firebaseConfig);
@@ -1427,7 +1492,12 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
           password: req.body?.password,
           ssl,
         });
-        const probe = await testSqlConnection({ provider, connectionUrl: rawUrl, ssl });
+        const probe = await testSqlConnection({
+          provider,
+          connectionUrl: rawUrl,
+          ssl,
+          skipTableAndUserProbe: true,
+        });
         connectionUrl = probe.effectiveConnectionUrl;
         ssl = probe.effectiveSsl;
       }
@@ -1478,6 +1548,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
             installed: true,
             provider: "firebase",
             firebaseConfig,
+            backupDatabases: validatedBackupDbs,
             googleClientId,
             allowedOrigins: [
               ...(Array.isArray(existingCfg.allowedOrigins) ? existingCfg.allowedOrigins : []),
@@ -1488,6 +1559,9 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
           });
           await resetMirrorOnDatabaseSwitch();
           await getSqliteMirrorDb().catch(() => {});
+          setImmediate(() => {
+            seedExtraSqlBackupDatabases().catch(() => {});
+          });
           return res.json({
             ok: true,
             provider: "firebase",
@@ -1516,6 +1590,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
           installed: true,
           provider: "firebase",
           firebaseConfig,
+          backupDatabases: validatedBackupDbs,
           googleClientId,
           allowedOrigins: [
             ...(Array.isArray(existingCfg.allowedOrigins) ? existingCfg.allowedOrigins : []),
@@ -1526,6 +1601,9 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         });
         await resetMirrorOnDatabaseSwitch();
         await getSqliteMirrorDb().catch(() => {});
+        setImmediate(() => {
+          seedExtraSqlBackupDatabases().catch(() => {});
+        });
         return res.json({
           ok: true,
           provider: "firebase",
@@ -1603,6 +1681,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         supabaseUrl,
         supabaseAnonKey,
         firebaseConfig,
+        backupDatabases: validatedBackupDbs,
         googleClientId,
         allowedOrigins: existingCfg.allowedOrigins,
       });
@@ -1690,6 +1769,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       const restoredCounts: Record<string, number> = {};
       let deletedUnknownSuperAdmins = 0;
       let finalUid = matchedExistingSa?.id || verifiedAdmin?.uid || "";
+      const installSessionId = adminAction !== "keep_existing" && verifiedAdmin ? makeServerSessionId() : "";
 
       await runInSqlTransaction(async (tx) => {
         if (backupCollections && typeof backupCollections === "object") {
@@ -1803,6 +1883,10 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
             updatePayload.photoURL = verifiedAdmin.picture;
           }
 
+          if (installSessionId) {
+            updatePayload.activeSessionId = installSessionId;
+          }
+
           await upsertDocumentWithTx(tx, "users", finalUid, updatePayload, "merge");
           await upsertDocumentWithTx(
             tx,
@@ -1830,6 +1914,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
             email: verifiedAdmin.email,
             photoURL: verifiedAdmin.picture || "",
             ...(verifiedAdmin.sub ? { googleSub: verifiedAdmin.sub, emailVerified: true } : {}),
+            ...(installSessionId ? { activeSessionId: installSessionId } : {}),
             role: "super_admin",
             status: "approved",
             schoolId: null,
@@ -1886,21 +1971,21 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         supabaseUrl,
         supabaseAnonKey,
         firebaseConfig,
+        backupDatabases: validatedBackupDbs,
         googleClientId,
         allowedOrigins: mergedAllowedOrigins,
         installedAt: new Date().toISOString(),
         installedByEmail: finalAdminEmail,
       });
 
-      await syncPrimaryAndMirror({ reason: "install" }).catch(() => {});
-
-      const installSessionId = adminAction !== "keep_existing" && verifiedAdmin ? makeServerSessionId() : "";
-      if (installSessionId && finalUid) {
-        await runInSqlTransaction((tx) =>
-          upsertDocumentWithTx(tx, "users", finalUid, { activeSessionId: installSessionId }, "merge"),
-        ).catch(() => {});
-      }
       invalidateCallerProfileCache();
+
+      setImmediate(() => {
+        if (provider !== "sqlite") {
+          syncPrimaryAndMirror({ reason: "install" }).catch(() => {});
+        }
+        seedExtraSqlBackupDatabases().catch(() => {});
+      });
 
       const sessionToken =
         adminAction !== "keep_existing" && verifiedAdmin
@@ -1945,6 +2030,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
           supabaseAnonKey: existingCfg.supabaseAnonKey,
           googleClientId: existingCfg.googleClientId || "",
           firebaseConfig: existingCfg.firebaseConfig || null,
+          backupDatabases: existingCfg.backupDatabases || [],
           allowedOrigins: existingCfg.allowedOrigins,
         });
       }
@@ -2684,6 +2770,38 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
     }
   });
 
+  app.post("/api/db/query-batch", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (getActiveDbProvider() === "none") {
+      return res.status(503).json({ error: "Database is not configured." });
+    }
+    try {
+      const { queries } = req.body || {};
+      if (!Array.isArray(queries) || queries.length === 0 || queries.length > 16) {
+        return res.status(400).json({ error: "Provide between 1 and 16 queries." });
+      }
+      const effectiveUid = req.callerProfileDocId || req.authUser!.uid;
+      const entries = await Promise.all(
+        queries.map(async (qItem: { key?: unknown; collection?: unknown; filters?: unknown }, index: number) => {
+          const collectionName = typeof qItem?.collection === "string" ? qItem.collection : "";
+          if (!COLLECTION_TABLE_MAP[collectionName]) {
+            throw new Error(`Invalid collection name at index ${index}.`);
+          }
+          const filters = Array.isArray(qItem?.filters) ? (qItem.filters as QueryFilter[]) : [];
+          const key = typeof qItem?.key === "string" && qItem.key ? qItem.key : `${collectionName}:${index}`;
+          const rows = await queryCollectionRows(collectionName, filters);
+          const visible = filterReadableRows(collectionName, rows, effectiveUid, req.callerProfile);
+          return [key, { docs: visible }];
+        }),
+      );
+      return res.json({ results: Object.fromEntries(entries) });
+    } catch (err) {
+      console.error("SQL batch query failed:", err);
+      const message = err instanceof Error ? err.message : "Database batch query failed.";
+      const status = message.startsWith("Invalid collection") ? 400 : 500;
+      return res.status(status).json({ error: message || "Database batch query failed." });
+    }
+  });
+
   app.post("/api/db/doc", requireAuth, async (req: AuthedRequest, res: Response) => {
     if (getActiveDbProvider() === "none") {
       return res.status(503).json({ error: "Database is not configured." });
@@ -3341,6 +3459,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
     }
     try {
       const syncResult = await syncPrimaryAndMirror({ reason: "manual" });
+      await seedExtraSqlBackupDatabases().catch(() => {});
       const status = await getFullMirrorSyncStatus();
       return res.json({ ...syncResult, status });
     } catch (err) {
@@ -3425,6 +3544,33 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       return res.json({ ok: true, ...result });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Failed to generate migration SQL.";
+      return res.status(400).json({ error: message });
+    }
+  });
+
+  app.get("/api/admin/git-update/status", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const fetchRemote = req.query?.fetch !== "0";
+      const status = await getGitUpdateStatus({ fetchRemote });
+      return res.json(status);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to check Git updates.";
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/admin/git-update/pull", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const result = await pullGitUpdates();
+      return res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to pull updates from Git.";
       return res.status(400).json({ error: message });
     }
   });
@@ -3536,6 +3682,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
 
       if (mirrorOps.length > 0) {
         await applyMirrorOps(mirrorOps, { queueOutbox: false });
+        scheduleExtraSqlBackupReplication(mirrorOps);
         const nowIso = new Date().toISOString();
         await setMirrorStates({ last_sync_at: nowIso, last_primary_ok_at: nowIso });
       }

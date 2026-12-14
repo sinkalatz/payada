@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { browserLocalPersistence, setPersistence } from "firebase/auth";
 import {
   Timestamp,
@@ -12,9 +12,12 @@ import {
   getActiveSessionId,
   getDoc,
   getDocs,
+  hydrateDbValue,
   onSnapshot,
   onUnifiedAuthStateChanged,
+  prefetchQueryBatch,
   query,
+  serializeDbValue,
   serverTimestamp,
   setDoc,
   syncExistingFirebaseUserToNeon,
@@ -506,6 +509,8 @@ export async function logoutUser(reason = "manual", profileDocId = "") {
   } catch (error) {
     console.warn("Session cleanup failed", error);
   } finally {
+    clearWarmQueryStorage();
+    clearAllSharedSubscriptions();
     collectionCache.clear();
     clearLocalSessionId();
     clearLocalActiveModule();
@@ -524,9 +529,11 @@ export function useAuthProfile() {
     const authUnsubscribe = onUnifiedAuthStateChanged(async (user) => {
       try {
         if (profileUnsubscribe) profileUnsubscribe();
+        clearAllSharedSubscriptions();
         collectionCache.clear();
 
         if (!user) {
+          clearWarmQueryStorage();
           setState({ loading: false, user: null, profile: null, error: "" });
           return;
         }
@@ -647,48 +654,286 @@ export function useAuthProfile() {
   return state;
 }
 
+const SUBSET_DERIVABLE_COLLECTIONS = new Set(["students", "classes", "payments", "feeTypes"]);
+const WARM_STORAGE_PREFIX = "sfm_swr_v1:";
+const WARM_STORAGE_MAX_CHARS = 180000;
+const SHARED_SUB_GRACE_MS = 15000;
+const sharedQueryEntries = new Map();
+let lastWarmUid = "";
+
+function makeQueryStoreKey(name, filters = []) {
+  return JSON.stringify({ name, filters });
+}
+
+function getWarmUid() {
+  return String(getActiveAuthUser()?.uid || "").trim();
+}
+
+function clearWarmQueryStorage() {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    const keysToRemove = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(WARM_STORAGE_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => window.localStorage.removeItem(k));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readWarmQueryCache(queryKey) {
+  const uid = getWarmUid();
+  if (!uid || typeof window === "undefined" || !window.localStorage) return null;
+  if (lastWarmUid && lastWarmUid !== uid) {
+    clearWarmQueryStorage();
+  }
+  lastWarmUid = uid;
+  try {
+    const raw = window.localStorage.getItem(`${WARM_STORAGE_PREFIX}${uid}:${queryKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.rows)) return null;
+    if (Date.now() - Number(parsed.at || 0) > 6 * 60 * 60 * 1000) return null;
+    return parsed.rows.map((row) => hydrateDbValue(row));
+  } catch {
+    return null;
+  }
+}
+
+function writeWarmQueryCache(queryKey, rows) {
+  const uid = getWarmUid();
+  if (!uid || typeof window === "undefined" || !window.localStorage) return;
+  if (queryKey.includes('"activityLogs"')) return;
+  lastWarmUid = uid;
+  try {
+    const encoded = JSON.stringify({
+      at: Date.now(),
+      rows: serializeDbValue(rows),
+    });
+    if (encoded.length > WARM_STORAGE_MAX_CHARS) return;
+    window.localStorage.setItem(`${WARM_STORAGE_PREFIX}${uid}:${queryKey}`, encoded);
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function clearAllSharedSubscriptions() {
+  for (const entry of sharedQueryEntries.values()) {
+    if (entry.releaseTimer) {
+      clearTimeout(entry.releaseTimer);
+      entry.releaseTimer = null;
+    }
+    if (typeof entry.unsub === "function") {
+      try {
+        entry.unsub();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  sharedQueryEntries.clear();
+}
+
+function extractSchoolYearScope(name, filters) {
+  if (!SUBSET_DERIVABLE_COLLECTIONS.has(name)) return null;
+  if (!Array.isArray(filters) || filters.length !== 2) return null;
+  const [f0, f1] = filters;
+  if (!Array.isArray(f0) || !Array.isArray(f1)) return null;
+  if (f0[0] === "schoolId" && f0[1] === "==" && f1[0] === "year" && f1[1] === "==") {
+    return { schoolId: f0[2], year: Number(f1[2]) };
+  }
+  if (f1[0] === "schoolId" && f1[1] === "==" && f0[0] === "year" && f0[1] === "==") {
+    return { schoolId: f1[2], year: Number(f0[2]) };
+  }
+  return null;
+}
+
+function ensureSharedQueryEntry(name, filters) {
+  const queryKey = makeQueryStoreKey(name, filters);
+  let entry = sharedQueryEntries.get(queryKey);
+  if (entry) {
+    if (entry.releaseTimer) {
+      clearTimeout(entry.releaseTimer);
+      entry.releaseTimer = null;
+    }
+    return entry;
+  }
+
+  const warmRows = collectionCache.get(queryKey) || readWarmQueryCache(queryKey);
+  entry = {
+    queryKey,
+    name,
+    filters,
+    rows: warmRows || [],
+    loading: !warmRows,
+    error: "",
+    hasSnapshot: false,
+    refCount: 0,
+    listeners: new Set(),
+    releaseTimer: null,
+    unsub: null,
+  };
+  sharedQueryEntries.set(queryKey, entry);
+
+  const parts = filters.map(([field, op, value]) => where(field, op, value));
+  const q = query(collection(db, name), ...parts);
+  entry.unsub = onSnapshot(
+    q,
+    (snap) => {
+      const rows = snap.docs.map((item) => ({ id: item.id, ...item.data() }));
+      entry.rows = rows;
+      entry.loading = false;
+      entry.error = "";
+      entry.hasSnapshot = true;
+      collectionCache.set(queryKey, rows);
+      writeWarmQueryCache(queryKey, rows);
+      for (const listener of entry.listeners) {
+        listener();
+      }
+    },
+    (err) => {
+      entry.error = err?.message || "Failed to load records.";
+      entry.loading = false;
+      for (const listener of entry.listeners) {
+        listener();
+      }
+    },
+  );
+
+  return entry;
+}
+
+function retainSharedQueryEntry(entry, listener) {
+  if (entry.releaseTimer) {
+    clearTimeout(entry.releaseTimer);
+    entry.releaseTimer = null;
+  }
+  entry.refCount += 1;
+  entry.listeners.add(listener);
+  return () => {
+    entry.listeners.delete(listener);
+    entry.refCount = Math.max(0, entry.refCount - 1);
+    if (entry.refCount === 0 && !entry.releaseTimer) {
+      entry.releaseTimer = setTimeout(() => {
+        if (entry.refCount === 0) {
+          if (typeof entry.unsub === "function") {
+            try {
+              entry.unsub();
+            } catch {
+              // ignore
+            }
+          }
+          sharedQueryEntries.delete(entry.queryKey);
+        }
+      }, SHARED_SUB_GRACE_MS);
+    }
+  };
+}
+
+export async function prefetchSchoolWorkspace(schoolId, year, isSuper = false) {
+  if (!schoolId) return;
+  const refs = [
+    query(collection(db, "schools"), ...(isSuper ? [] : [where("__name__", "==", schoolId)])),
+    query(collection(db, "students"), where("schoolId", "==", schoolId)),
+    query(collection(db, "classes"), where("schoolId", "==", schoolId)),
+    query(collection(db, "payments"), where("schoolId", "==", schoolId)),
+    query(collection(db, "feeTypes"), where("schoolId", "==", schoolId)),
+    query(collection(db, "bankAccounts"), where("schoolId", "==", schoolId)),
+    ...(year
+      ? [
+          query(collection(db, "feeNames"), where("schoolId", "==", schoolId), where("year", "==", Number(year))),
+          query(collection(db, "setupRegistrations"), where("schoolId", "==", schoolId)),
+        ]
+      : []),
+  ];
+  await prefetchQueryBatch(refs).catch(() => {});
+}
+
 export function useCollection(name, filters = [], sortField = "createdAt", enabled = true) {
-  const [items, setItems] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const cacheKey = JSON.stringify({ name, filters, sortField });
+  const queryKey = makeQueryStoreKey(name, filters);
+  const subsetScope = useMemo(() => extractSchoolYearScope(name, filters), [queryKey]);
+
+  const computeSnapshotState = () => {
+    if (!enabled) {
+      return { rows: [], loading: false, error: "" };
+    }
+    if (subsetScope && subsetScope.schoolId && subsetScope.schoolId !== "__none__") {
+      const parentKey = makeQueryStoreKey(name, [["schoolId", "==", subsetScope.schoolId]]);
+      const parentEntry = sharedQueryEntries.get(parentKey);
+      if (parentEntry && (parentEntry.hasSnapshot || !parentEntry.loading || parentEntry.rows.length > 0)) {
+        const filtered = parentEntry.rows.filter((item) => Number(item?.year) === subsetScope.year);
+        return {
+          rows: filtered,
+          loading: parentEntry.loading && filtered.length === 0,
+          error: parentEntry.error || "",
+        };
+      }
+      const parentWarm = collectionCache.get(parentKey) || readWarmQueryCache(parentKey);
+      if (parentWarm) {
+        return {
+          rows: parentWarm.filter((item) => Number(item?.year) === subsetScope.year),
+          loading: false,
+          error: "",
+        };
+      }
+    }
+    const existing = sharedQueryEntries.get(queryKey);
+    if (existing) {
+      return { rows: existing.rows, loading: existing.loading, error: existing.error };
+    }
+    const warm = collectionCache.get(queryKey) || readWarmQueryCache(queryKey);
+    if (warm) {
+      return { rows: warm, loading: false, error: "" };
+    }
+    return { rows: [], loading: true, error: "" };
+  };
+
+  const [rawState, setRawState] = useState(computeSnapshotState);
 
   useEffect(() => {
     if (!enabled) {
-      setItems([]);
-      setLoading(false);
-      setError("");
-      return;
+      setRawState({ rows: [], loading: false, error: "" });
+      return undefined;
     }
 
-    const cached = collectionCache.get(cacheKey);
-    if (cached) {
-      setItems(cached);
-      setLoading(false);
-    } else {
-      setLoading(true);
+    if (subsetScope && subsetScope.schoolId && subsetScope.schoolId !== "__none__") {
+      const parentEntry = ensureSharedQueryEntry(name, [["schoolId", "==", subsetScope.schoolId]]);
+      const syncFromParent = () => {
+        const filtered = parentEntry.rows.filter((item) => Number(item?.year) === subsetScope.year);
+        setRawState({
+          rows: filtered,
+          loading: parentEntry.loading && filtered.length === 0,
+          error: parentEntry.error || "",
+        });
+      };
+      syncFromParent();
+      return retainSharedQueryEntry(parentEntry, syncFromParent);
     }
 
-    const parts = filters.map(([field, op, value]) => where(field, op, value));
-    const q = query(collection(db, name), ...parts);
-    return onSnapshot(
-      q,
-      (snap) => {
-        const rows = snap.docs.map((item) => ({ id: item.id, ...item.data() }));
-        rows.sort((a, b) => compareValues(a[sortField], b[sortField]));
-        collectionCache.set(cacheKey, rows);
-        setItems(rows);
-        setLoading(false);
-        setError("");
-      },
-      (err) => {
-        setError(err.message);
-        setLoading(false);
-      },
-    );
-  }, [cacheKey, enabled, name, sortField]);
+    const entry = ensureSharedQueryEntry(name, filters);
+    const syncFromEntry = () => {
+      setRawState({
+        rows: entry.rows,
+        loading: entry.loading,
+        error: entry.error || "",
+      });
+    };
+    syncFromEntry();
+    return retainSharedQueryEntry(entry, syncFromEntry);
+  }, [queryKey, enabled, name]);
 
-  return { items, loading, error };
+  const items = useMemo(() => {
+    if (!rawState.rows.length) return [];
+    const copy = [...rawState.rows];
+    copy.sort((a, b) => compareValues(a[sortField], b[sortField]));
+    return copy;
+  }, [rawState.rows, sortField]);
+
+  return { items, loading: rawState.loading, error: rawState.error };
 }
 
 export function compareValues(a, b) {

@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   Copy,
   Database,
-  Download,
   KeyRound,
   RefreshCw,
   ShieldCheck,
@@ -302,27 +301,25 @@ export function GoogleGsiButton({
   );
 }
 
-export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstallStatus }) {
-  const currentOrigin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
-  const currentHost = typeof window !== "undefined" ? window.location.hostname : "localhost";
-
-  const initialProvider =
-    installStatus?.provider && installStatus.provider !== "none" ? installStatus.provider : "sqlite";
-  const initialProviderMeta = DB_PROVIDERS.find((p) => p.id === initialProvider) || DB_PROVIDERS[0];
-
-  const [step, setStep] = useState(1);
-  const [provider, setProvider] = useState(initialProvider);
-  const [inputMode, setInputMode] = useState("uri");
-  const [dbForm, setDbForm] = useState({
-    connectionUrl: initialProvider === "sqlite" ? "data/school-fees.sqlite" : "",
+function createInitialDbConfig(providerId, installStatus, isBackup = false) {
+  const meta = DB_PROVIDERS.find((p) => p.id === providerId) || DB_PROVIDERS[0];
+  return {
+    inputMode: "uri",
+    connectionUrl:
+      providerId === "sqlite"
+        ? isBackup
+          ? "data/school-fees-secondary.sqlite"
+          : "data/school-fees.sqlite"
+        : "",
     host: "",
-    port: initialProviderMeta.defaultPort || "5432",
+    port: meta.defaultPort || "5432",
     database: "",
     username: "",
     password: "",
-    ssl: Boolean(initialProviderMeta.defaultSsl),
+    ssl: Boolean(meta.defaultSsl),
     supabaseUrl: "",
     supabaseAnonKey: "",
+    firebaseSnippet: "",
     firebaseConfig: {
       apiKey: installStatus?.firebaseConfig?.apiKey || "",
       authDomain: installStatus?.firebaseConfig?.authDomain || "",
@@ -331,11 +328,32 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
       messagingSenderId: installStatus?.firebaseConfig?.messagingSenderId || "",
       appId: installStatus?.firebaseConfig?.appId || "",
     },
-  });
+  };
+}
+
+export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstallStatus }) {
+  const currentOrigin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+  const currentHost = typeof window !== "undefined" ? window.location.hostname : "localhost";
+
+  const initialProvider =
+    installStatus?.provider && installStatus.provider !== "none" ? installStatus.provider : "sqlite";
+
+  const [step, setStep] = useState(1);
+  const [selectedProviders, setSelectedProviders] = useState([initialProvider]);
+  const [defaultProvider, setDefaultProvider] = useState(initialProvider);
+  const [focusedGuideProvider, setFocusedGuideProvider] = useState(initialProvider);
+  const [dbConfigs, setDbConfigs] = useState(() => ({
+    [initialProvider]: createInitialDbConfig(initialProvider, installStatus, false),
+  }));
   const [pairFirestoreSync, setPairFirestoreSync] = useState(
-    () => Boolean(installStatus?.firebaseConfig?.projectId || initialProvider === "sqlite"),
+    () => Boolean(installStatus?.firebaseConfig?.projectId),
   );
-  const [firebaseSnippet, setFirebaseSnippet] = useState("");
+
+  const backupProviders = useMemo(
+    () => (defaultProvider ? selectedProviders.filter((id) => id !== defaultProvider) : []),
+    [selectedProviders, defaultProvider],
+  );
+  const provider = defaultProvider || selectedProviders[0] || "sqlite";
 
   const [googleClientId, setGoogleClientId] = useState(installStatus?.googleClientId || "");
   const [testResult, setTestResult] = useState(null);
@@ -430,34 +448,88 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
     setInstallError("");
   }, [hasExistingSuperAdmin]);
 
-  function selectProvider(nextProvider) {
-    const meta = DB_PROVIDERS.find((p) => p.id === nextProvider) || DB_PROVIDERS[0];
-    setProvider(nextProvider);
+  function getProviderForm(provId) {
+    return dbConfigs[provId] || createInitialDbConfig(provId, installStatus, defaultProvider !== provId);
+  }
+
+  function toggleProvider(targetId) {
     setTestResult(null);
     setTestError("");
-    setDbForm((prev) => {
-      let nextUrl = prev.connectionUrl;
-      if (nextProvider === "sqlite") {
-        if (!nextUrl || /^(postgres|postgresql|mysql)/i.test(nextUrl.trim())) {
-          nextUrl = "data/school-fees.sqlite";
-        }
-      } else if (nextUrl.trim() === "data/school-fees.sqlite") {
-        nextUrl = "";
+
+    const isSelected = selectedProviders.includes(targetId);
+    if (isSelected) {
+      if (selectedProviders.length <= 1) {
+        setFocusedGuideProvider(targetId);
+        return;
       }
-      return {
-        ...prev,
-        connectionUrl: nextUrl,
-        port: meta.defaultPort || prev.port,
-        ssl: meta.defaultSsl,
-      };
+      const next = selectedProviders.filter((id) => id !== targetId);
+      setSelectedProviders(next);
+      if (next.length === 1) {
+        const lone = next[0];
+        setDefaultProvider(lone);
+        setFocusedGuideProvider(lone);
+        if (lone === "sqlite") {
+          setDbConfigs((prev) => {
+            const cur = prev.sqlite || createInitialDbConfig("sqlite", installStatus, false);
+            if (cur.connectionUrl === "data/school-fees-secondary.sqlite") {
+              return { ...prev, sqlite: { ...cur, connectionUrl: "data/school-fees.sqlite" } };
+            }
+            return prev;
+          });
+        }
+      } else {
+        if (defaultProvider === targetId) {
+          setDefaultProvider("");
+        }
+        if (focusedGuideProvider === targetId) {
+          setFocusedGuideProvider(next[0]);
+        }
+      }
+      return;
+    }
+
+    const next = [...selectedProviders, targetId];
+    setSelectedProviders(next);
+    setFocusedGuideProvider(targetId);
+    setDbConfigs((prev) => ({
+      ...prev,
+      [targetId]: prev[targetId] || createInitialDbConfig(targetId, installStatus, next.length > 1),
+    }));
+    // Whenever > 1 DB is selected, force the user to explicitly pick which one is Default
+    if (next.length > 1) {
+      setDefaultProvider("");
+    }
+    if (targetId === "firebase") {
+      setPairFirestoreSync(false);
+    }
+  }
+
+  function chooseDefaultProvider(targetId) {
+    if (!selectedProviders.includes(targetId)) return;
+    setTestResult(null);
+    setTestError("");
+    setDefaultProvider(targetId);
+    setFocusedGuideProvider(targetId);
+    setDbConfigs((prev) => {
+      if (!prev.sqlite) return prev;
+      const curUrl = prev.sqlite.connectionUrl;
+      if (targetId === "sqlite" && curUrl === "data/school-fees-secondary.sqlite") {
+        return { ...prev, sqlite: { ...prev.sqlite, connectionUrl: "data/school-fees.sqlite" } };
+      }
+      if (targetId !== "sqlite" && curUrl === "data/school-fees.sqlite") {
+        return { ...prev, sqlite: { ...prev.sqlite, connectionUrl: "data/school-fees-secondary.sqlite" } };
+      }
+      return prev;
     });
   }
 
-  function updateDbField(patch) {
+  function updateProviderField(provId, patch) {
     setTestResult(null);
     setTestError("");
-    setDbForm((prev) => {
-      const next = { ...prev, ...patch };
+    setFocusedGuideProvider(provId);
+    setDbConfigs((prev) => {
+      const current = prev[provId] || createInitialDbConfig(provId, installStatus, defaultProvider !== provId);
+      const next = { ...current, ...patch };
       if (!("ssl" in patch)) {
         const target = `${next.connectionUrl || ""} ${next.host || ""}`.toLowerCase();
         const looksLocal =
@@ -470,102 +542,145 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
           next.ssl = false;
         }
       }
-      return next;
+      return { ...prev, [provId]: next };
     });
   }
 
-  function updateFirebaseField(field, value) {
+  function updateProviderFirebaseField(provId, field, value) {
     setTestResult(null);
     setTestError("");
-    setDbForm((prev) => ({
-      ...prev,
-      firebaseConfig: { ...prev.firebaseConfig, [field]: value },
-    }));
+    setFocusedGuideProvider(provId);
+    setDbConfigs((prev) => {
+      const current = prev[provId] || createInitialDbConfig(provId, installStatus, defaultProvider !== provId);
+      return {
+        ...prev,
+        [provId]: {
+          ...current,
+          firebaseConfig: { ...current.firebaseConfig, [field]: value },
+        },
+      };
+    });
   }
 
-  function applyFirebaseSnippetText(rawText) {
-    setFirebaseSnippet(rawText);
+  function applyProviderFirebaseSnippet(provId, rawText) {
     const parsed = parseFirebaseConfigSnippet(rawText);
-    if (!parsed) return;
     setTestResult(null);
     setTestError("");
-    setDbForm((prev) => ({
-      ...prev,
-      firebaseConfig: {
-        apiKey: parsed.apiKey || prev.firebaseConfig.apiKey,
-        authDomain: parsed.authDomain || prev.firebaseConfig.authDomain,
-        projectId: parsed.projectId || prev.firebaseConfig.projectId,
-        storageBucket: parsed.storageBucket || prev.firebaseConfig.storageBucket,
-        messagingSenderId: parsed.messagingSenderId || prev.firebaseConfig.messagingSenderId,
-        appId: parsed.appId || prev.firebaseConfig.appId,
-      },
-    }));
+    setFocusedGuideProvider(provId);
+    setDbConfigs((prev) => {
+      const current = prev[provId] || createInitialDbConfig(provId, installStatus, defaultProvider !== provId);
+      return {
+        ...prev,
+        [provId]: {
+          ...current,
+          firebaseSnippet: rawText,
+          firebaseConfig: parsed
+            ? {
+                apiKey: parsed.apiKey || current.firebaseConfig.apiKey,
+                authDomain: parsed.authDomain || current.firebaseConfig.authDomain,
+                projectId: parsed.projectId || current.firebaseConfig.projectId,
+                storageBucket: parsed.storageBucket || current.firebaseConfig.storageBucket,
+                messagingSenderId: parsed.messagingSenderId || current.firebaseConfig.messagingSenderId,
+                appId: parsed.appId || current.firebaseConfig.appId,
+              }
+            : current.firebaseConfig,
+        },
+      };
+    });
   }
 
-  function getCleanFirebaseConfig() {
+  function getCleanFirebaseConfig(provId = "firebase") {
+    const fb = getProviderForm(provId).firebaseConfig;
     return {
-      apiKey: dbForm.firebaseConfig.apiKey.trim(),
-      authDomain: dbForm.firebaseConfig.authDomain.trim(),
-      projectId: dbForm.firebaseConfig.projectId.trim(),
-      storageBucket: dbForm.firebaseConfig.storageBucket.trim(),
-      messagingSenderId: dbForm.firebaseConfig.messagingSenderId.trim(),
-      appId: dbForm.firebaseConfig.appId.trim(),
+      apiKey: String(fb.apiKey || "").trim(),
+      authDomain: String(fb.authDomain || "").trim(),
+      projectId: String(fb.projectId || "").trim(),
+      storageBucket: String(fb.storageBucket || "").trim(),
+      messagingSenderId: String(fb.messagingSenderId || "").trim(),
+      appId: String(fb.appId || "").trim(),
     };
   }
 
-  function hasAnyFirebaseSyncInput() {
-    const fb = getCleanFirebaseConfig();
+  function hasAnyFirebaseSyncInput(provId = "firebase") {
+    const fb = getCleanFirebaseConfig(provId);
     return Boolean(fb.apiKey || fb.authDomain || fb.projectId || fb.appId);
   }
 
-  function hasCompleteFirebaseSyncInput() {
-    const fb = getCleanFirebaseConfig();
+  function hasCompleteFirebaseSyncInput(provId = "firebase") {
+    const fb = getCleanFirebaseConfig(provId);
     return Boolean(fb.apiKey && fb.authDomain && fb.projectId && fb.appId);
   }
 
-  function buildConnectionPayload() {
-    if (provider === "firebase") {
+  function buildProviderPayload(provId, isPrimary = false) {
+    const form = getProviderForm(provId);
+    const hasExplicitFbBackup = selectedProviders.includes("firebase");
+    const optionalPairedFb =
+      isPrimary &&
+      provId !== "firebase" &&
+      !hasExplicitFbBackup &&
+      pairFirestoreSync &&
+      hasCompleteFirebaseSyncInput("firebase")
+        ? { firebaseConfig: getCleanFirebaseConfig("firebase") }
+        : {};
+
+    if (provId === "firebase") {
       return {
         provider: "firebase",
-        firebaseConfig: getCleanFirebaseConfig(),
+        firebaseConfig: getCleanFirebaseConfig("firebase"),
       };
     }
-    if (provider === "sqlite") {
-      const sqlitePath = dbForm.connectionUrl.trim() || "data/school-fees.sqlite";
+    if (provId === "sqlite") {
+      const fallbackPath = isPrimary ? "data/school-fees.sqlite" : "data/school-fees-secondary.sqlite";
+      const sqlitePath = String(form.connectionUrl || "").trim() || fallbackPath;
       return {
         provider: "sqlite",
         sqlitePath,
         connectionUrl: sqlitePath,
         ssl: false,
-        ...(pairFirestoreSync && hasCompleteFirebaseSyncInput() ? { firebaseConfig: getCleanFirebaseConfig() } : {}),
+        ...optionalPairedFb,
       };
     }
+    const testedMeta = isPrimary
+      ? testResult
+      : testResult?.backupResults?.find((r) => r.provider === provId);
     return {
-      provider,
-      connectionUrl: inputMode === "uri" ? dbForm.connectionUrl.trim() : "",
-      host: inputMode === "fields" ? dbForm.host.trim() : "",
-      port: inputMode === "fields" ? dbForm.port.trim() : "",
-      database: inputMode === "fields" ? dbForm.database.trim() : "",
-      username: inputMode === "fields" ? dbForm.username.trim() : "",
-      password: inputMode === "fields" ? dbForm.password : "",
-      ssl: Boolean(dbForm.ssl),
-      supabaseUrl: provider === "supabase" ? dbForm.supabaseUrl.trim() : "",
-      supabaseAnonKey: provider === "supabase" ? dbForm.supabaseAnonKey.trim() : "",
-      ...(pairFirestoreSync && hasCompleteFirebaseSyncInput() ? { firebaseConfig: getCleanFirebaseConfig() } : {}),
+      provider: provId,
+      connectionUrl: form.inputMode === "uri" ? String(form.connectionUrl || "").trim() : "",
+      host: form.inputMode === "fields" ? String(form.host || "").trim() : "",
+      port: form.inputMode === "fields" ? String(form.port || "").trim() : "",
+      database: form.inputMode === "fields" ? String(form.database || "").trim() : "",
+      username: form.inputMode === "fields" ? String(form.username || "").trim() : "",
+      password: form.inputMode === "fields" ? form.password || "" : "",
+      ssl: testedMeta?.effectiveSsl !== undefined ? Boolean(testedMeta.effectiveSsl) : Boolean(form.ssl),
+      supabaseUrl: provId === "supabase" ? String(form.supabaseUrl || "").trim() : "",
+      supabaseAnonKey: provId === "supabase" ? String(form.supabaseAnonKey || "").trim() : "",
+      ...optionalPairedFb,
     };
   }
 
+  function buildConnectionPayload() {
+    const primaryPayload = buildProviderPayload(provider, true);
+    const backupDatabases = backupProviders.map((bp) => buildProviderPayload(bp, false));
+    return {
+      ...primaryPayload,
+      defaultProvider: provider,
+      backupDatabases,
+    };
+  }
+
+  function hasRequiredInputsFor(provId) {
+    const form = getProviderForm(provId);
+    if (provId === "sqlite") return true;
+    if (provId === "firebase") return hasCompleteFirebaseSyncInput("firebase");
+    if (form.inputMode === "uri") return Boolean(String(form.connectionUrl || "").trim());
+    return Boolean(
+      String(form.host || "").trim() && String(form.database || "").trim() && String(form.username || "").trim(),
+    );
+  }
+
   function hasRequiredInputs() {
-    if (provider === "sqlite") {
-      return true;
-    }
-    if (provider === "firebase") {
-      return hasCompleteFirebaseSyncInput();
-    }
-    if (inputMode === "uri") {
-      return Boolean(dbForm.connectionUrl.trim());
-    }
-    return Boolean(dbForm.host.trim() && dbForm.database.trim() && dbForm.username.trim());
+    if (!defaultProvider) return false;
+    return [defaultProvider, ...backupProviders].every((id) => hasRequiredInputsFor(id));
   }
 
   useEffect(() => {
@@ -599,18 +714,32 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
   async function handleTestConnection() {
     setTestError("");
     setTestResult(null);
-    if (!hasRequiredInputs()) {
-      setTestError("Fill in all required connection/API fields for the selected database before testing.");
+    if (selectedProviders.length > 1 && !defaultProvider) {
+      setTestError(
+        "More than one database is selected. Choose which database is the Default (Primary) database before testing.",
+      );
       return;
     }
-    if (provider !== "firebase" && pairFirestoreSync && hasAnyFirebaseSyncInput() && !hasCompleteFirebaseSyncInput()) {
+    const missingProv = [defaultProvider, ...backupProviders].find((id) => !hasRequiredInputsFor(id));
+    if (missingProv) {
+      const meta = DB_PROVIDERS.find((p) => p.id === missingProv);
+      setTestError(`Fill in all required connection/API fields for ${meta?.name || missingProv} before testing.`);
+      return;
+    }
+    if (
+      !selectedProviders.includes("firebase") &&
+      defaultProvider !== "firebase" &&
+      pairFirestoreSync &&
+      hasAnyFirebaseSyncInput("firebase") &&
+      !hasCompleteFirebaseSyncInput("firebase")
+    ) {
       setTestError("To pair Cloud Firestore Sync, fill in apiKey, authDomain, projectId, and appId (or leave them all empty).");
       return;
     }
     setTestBusy(true);
     try {
-      const payload = buildConnectionPayload();
-      const res = await testInstallConnection(payload);
+      const primaryPayload = buildProviderPayload(defaultProvider, true);
+      const res = await testInstallConnection(primaryPayload);
       if (!res || res.ok !== true) {
         throw new Error(
           res?.error ||
@@ -618,10 +747,10 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
         );
       }
       let firestoreSyncVerified = false;
-      if (provider === "firebase") {
-        applyCustomFirebaseConfig(payload.firebaseConfig);
-      } else if (pairFirestoreSync && hasCompleteFirebaseSyncInput()) {
-        const fbCfg = getCleanFirebaseConfig();
+      if (defaultProvider === "firebase") {
+        applyCustomFirebaseConfig(primaryPayload.firebaseConfig);
+      } else if (!selectedProviders.includes("firebase") && pairFirestoreSync && hasCompleteFirebaseSyncInput("firebase")) {
+        const fbCfg = getCleanFirebaseConfig("firebase");
         const fbRes = await testInstallConnection({ provider: "firebase", firebaseConfig: fbCfg });
         if (!fbRes || fbRes.ok !== true) {
           throw new Error(fbRes?.error || "Cloud Firestore sync check failed.");
@@ -629,9 +758,31 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
         applyCustomFirebaseConfig(fbCfg);
         firestoreSyncVerified = true;
       }
+
+      const backupResults = [];
+      for (const bId of backupProviders) {
+        const bMeta = DB_PROVIDERS.find((p) => p.id === bId);
+        const bPayload = buildProviderPayload(bId, false);
+        const bRes = await testInstallConnection(bPayload);
+        if (!bRes || bRes.ok !== true) {
+          throw new Error(
+            bRes?.error || `Backup database connection check failed for ${bMeta?.name || bId}.`,
+          );
+        }
+        if (bId === "firebase") {
+          applyCustomFirebaseConfig(bPayload.firebaseConfig);
+          firestoreSyncVerified = true;
+        }
+        backupResults.push({
+          ...bRes,
+          provider: bId,
+          label: bMeta?.name || bId,
+        });
+      }
+
       setBackendConnectedOverride(true);
       setBackendBannerOpen(false);
-      setTestResult({ ...res, firestoreSyncVerified });
+      setTestResult({ ...res, firestoreSyncVerified, backupResults });
     } catch (err) {
       setTestResult(null);
       if (err?.backendUnreachable) {
@@ -645,6 +796,11 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
   }
 
   function handleGoToStep(targetStep) {
+    if (targetStep >= 2 && (selectedProviders.length > 1 && !defaultProvider)) {
+      setTestError("Choose your Default (Primary) database and test all selected database connections first.");
+      setStep(1);
+      return;
+    }
     if (targetStep >= 2 && !testResult?.ok) {
       setTestError("Verify your database connection with 'Test Database Connection' before proceeding.");
       setStep(1);
@@ -816,7 +972,9 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
       applyCustomFirebaseConfig(connPayload.firebaseConfig);
       const res = await completeSystemInstall({
         provider: "firebase",
+        defaultProvider: "firebase",
         firebaseConfig: connPayload.firebaseConfig,
+        backupDatabases: connPayload.backupDatabases,
         googleClientId: googleClientId.trim(),
         backup: backupPreview
           ? {
@@ -946,7 +1104,9 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
 
       const res = await completeSystemInstall({
         provider: "firebase",
+        defaultProvider: "firebase",
         firebaseConfig: connPayload.firebaseConfig,
+        backupDatabases: connPayload.backupDatabases,
         googleClientId: googleClientId.trim(),
         superAdmin: {
           name: superAdmin.name.trim() || fbUser.displayName || "Super Admin",
@@ -963,12 +1123,283 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
   }
 
   const activeProviderMeta = DB_PROVIDERS.find((p) => p.id === provider) || DB_PROVIDERS[0];
-  const guide = DB_INSTRUCTIONS_EN[provider] || DB_INSTRUCTIONS_EN.neon;
+  const guideProvider = selectedProviders.includes(focusedGuideProvider)
+    ? focusedGuideProvider
+    : provider;
+  const guide = DB_INSTRUCTIONS_EN[guideProvider] || DB_INSTRUCTIONS_EN.neon;
   const firebaseDomainMissing =
-    provider === "firebase" &&
+    selectedProviders.includes("firebase") &&
     testResult?.ok &&
     Array.isArray(testResult.authorizedDomains) &&
     !testResult.authorizedDomains.includes(currentHost);
+
+  function renderDbConfigSection(provId, { isDefault = false } = {}) {
+    const meta = DB_PROVIDERS.find((p) => p.id === provId) || DB_PROVIDERS[0];
+    const form = getProviderForm(provId);
+    const defaultSqlitePlaceholder = isDefault ? "data/school-fees.sqlite" : "data/school-fees-secondary.sqlite";
+
+    return (
+      <div key={provId} className={`install-db-section ${isDefault ? "is-default" : ""}`}>
+        <div className="install-db-section-head">
+          <div>
+            <strong>{meta.name}</strong>{" "}
+            <small style={{ color: "var(--muted)" }}>({meta.badge})</small>
+          </div>
+          <span className={`db-role-pill ${isDefault ? "is-default" : "is-backup"}`}>
+            {isDefault ? "Default (Primary)" : "Backup Database"}
+          </span>
+        </div>
+
+        {provId === "sqlite" ? (
+          <div style={{ display: "grid", gap: 10 }}>
+            <label>
+              Local SQLite File Path on Backend Server
+              <input
+                placeholder={defaultSqlitePlaceholder}
+                value={form.connectionUrl}
+                onChange={(e) => updateProviderField(provId, { connectionUrl: e.target.value })}
+              />
+              <FieldHint>
+                Managed directly by <code>backend/server.ts</code>. Leave as{" "}
+                <code>{defaultSqlitePlaceholder}</code> or specify an absolute/relative{" "}
+                <code>.sqlite</code> path inside your backend folder.
+              </FieldHint>
+            </label>
+          </div>
+        ) : provId !== "firebase" ? (
+          <>
+            <div className="tabs" style={{ marginTop: 2 }}>
+              <button
+                type="button"
+                className={form.inputMode === "uri" ? "active" : ""}
+                onClick={() => updateProviderField(provId, { inputMode: "uri" })}
+              >
+                Connection URI
+              </button>
+              <button
+                type="button"
+                className={form.inputMode === "fields" ? "active" : ""}
+                onClick={() => updateProviderField(provId, { inputMode: "fields" })}
+              >
+                Host &amp; Credentials
+              </button>
+            </div>
+
+            {form.inputMode === "uri" ? (
+              <label>
+                {meta.name} Connection String (URI) *
+                <input
+                  type="password"
+                  required
+                  placeholder={meta.uriPlaceholder}
+                  value={form.connectionUrl}
+                  onChange={(e) => updateProviderField(provId, { connectionUrl: e.target.value })}
+                />
+                <FieldHint>
+                  {provId === "neon" &&
+                    "Where to find: console.neon.tech -> Project Overview -> Connect -> turn Pooled connection ON -> copy postgresql://... string."}
+                  {provId === "supabase" &&
+                    "Where to find: app.supabase.com -> Project -> Connect -> URI -> select Session Pooler (5432) or Transaction Pooler (6543) & enter your DB password."}
+                  {provId === "postgres" &&
+                    "Where to find: From your PostgreSQL provider or local Postgres (format: postgresql://user:password@localhost:5432/school_fees)."}
+                  {provId === "mysql" &&
+                    "Where to find: From cPanel / Cloud SQL / local MySQL (format: mysql://user:password@localhost:3306/school_fees)."}
+                </FieldHint>
+              </label>
+            ) : (
+              <div className="install-two-col">
+                <label>
+                  Database Host *
+                  <input
+                    required
+                    placeholder={provId === "mysql" ? "localhost or db.example.com" : "ep-xxx-pooler.aws.neon.tech"}
+                    value={form.host}
+                    onChange={(e) => updateProviderField(provId, { host: e.target.value })}
+                  />
+                  <FieldHint>
+                    {provId === "neon"
+                      ? "Neon Connect -> Parameters -> PGHOST (use the -pooler hostname)."
+                      : provId === "supabase"
+                        ? "Supabase Settings -> Database -> Connection parameters -> Host (pooler.supabase.com)."
+                        : "Use localhost / 127.0.0.1 for local DB or your remote server IP/hostname."}
+                  </FieldHint>
+                </label>
+                <label>
+                  Port *
+                  <input
+                    required
+                    placeholder={meta.defaultPort}
+                    value={form.port}
+                    onChange={(e) => updateProviderField(provId, { port: e.target.value })}
+                  />
+                  <FieldHint>
+                    Default port: {meta.defaultPort}. For Supabase pooler use 6543 or 5432.
+                  </FieldHint>
+                </label>
+                <label>
+                  Database Name *
+                  <input
+                    required
+                    placeholder={provId === "mysql" ? "school_fees" : "neondb"}
+                    value={form.database}
+                    onChange={(e) => updateProviderField(provId, { database: e.target.value })}
+                  />
+                  <FieldHint>
+                    {provId === "neon"
+                      ? "Neon Dashboard -> Databases tab (default is neondb)."
+                      : provId === "supabase"
+                        ? "Supabase default database name is postgres."
+                        : "Name of your database (local databases are created automatically if missing)."}
+                  </FieldHint>
+                </label>
+                <label>
+                  Username *
+                  <input
+                    required
+                    placeholder={provId === "mysql" ? "root" : "postgres"}
+                    value={form.username}
+                    onChange={(e) => updateProviderField(provId, { username: e.target.value })}
+                  />
+                  <FieldHint>
+                    {provId === "supabase"
+                      ? "Look in Connection parameters -> User (usually postgres.[project-ref])."
+                      : "Database role/user with CREATE TABLE and read/write rights."}
+                  </FieldHint>
+                </label>
+                <label style={{ gridColumn: "1 / -1" }}>
+                  Password *
+                  <input
+                    type="password"
+                    placeholder="Database password"
+                    value={form.password}
+                    onChange={(e) => updateProviderField(provId, { password: e.target.value })}
+                  />
+                  <FieldHint>
+                    Password created for this database role (never stored in browser storage).
+                  </FieldHint>
+                </label>
+              </div>
+            )}
+
+            <label className="checkbox" style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
+              <input
+                type="checkbox"
+                checked={form.ssl}
+                onChange={(e) => updateProviderField(provId, { ssl: e.target.checked })}
+              />
+              <span>Require SSL / TLS connection (recommended for cloud Neon/Supabase; disable for localhost)</span>
+            </label>
+
+            {provId === "supabase" && (
+              <div className="install-two-col">
+                <label>
+                  Supabase Project URL (optional)
+                  <input
+                    placeholder="https://xxxxx.supabase.co"
+                    value={form.supabaseUrl}
+                    onChange={(e) => updateProviderField(provId, { supabaseUrl: e.target.value })}
+                  />
+                  <FieldHint>
+                    Where to find: Project Settings -&gt; Data API (or API) -&gt; Project URL.
+                  </FieldHint>
+                </label>
+                <label>
+                  Supabase Anon Public Key (optional)
+                  <input
+                    type="password"
+                    placeholder="eyJhbGci..."
+                    value={form.supabaseAnonKey}
+                    onChange={(e) => updateProviderField(provId, { supabaseAnonKey: e.target.value })}
+                  />
+                  <FieldHint>
+                    Where to find: Project Settings -&gt; API Keys -&gt; anon / public key.
+                  </FieldHint>
+                </label>
+              </div>
+            )}
+          </>
+        ) : (
+          <div style={{ display: "grid", gap: 12 }}>
+            <p className="notice">
+              Paste your Firebase Web App snippet from{" "}
+              <strong>console.firebase.google.com -&gt; Project Settings -&gt; General -&gt; Your apps</strong> to
+              fill every field automatically.
+            </p>
+            <label>
+              Quick Paste <code>firebaseConfig</code> snippet (optional)
+              <textarea
+                rows={4}
+                placeholder={'const firebaseConfig = {\n  apiKey: "...",\n  authDomain: "...",\n  projectId: "...",\n  appId: "..."\n};'}
+                value={form.firebaseSnippet}
+                onChange={(e) => applyProviderFirebaseSnippet("firebase", e.target.value)}
+                style={{ fontFamily: "monospace", fontSize: "12px" }}
+              />
+            </label>
+            <div className="install-two-col">
+              <label>
+                Firebase API Key (apiKey) *
+                <input
+                  required
+                  placeholder="AIzaSy..."
+                  value={form.firebaseConfig.apiKey}
+                  onChange={(e) => updateProviderFirebaseField("firebase", "apiKey", e.target.value)}
+                />
+                <FieldHint>Project Settings -&gt; General -&gt; Web app -&gt; apiKey</FieldHint>
+              </label>
+              <label>
+                Auth Domain (authDomain) *
+                <input
+                  required
+                  placeholder="your-project.firebaseapp.com"
+                  value={form.firebaseConfig.authDomain}
+                  onChange={(e) => updateProviderFirebaseField("firebase", "authDomain", e.target.value)}
+                />
+                <FieldHint>Project Settings -&gt; General -&gt; Web app -&gt; authDomain</FieldHint>
+              </label>
+              <label>
+                Project ID (projectId) *
+                <input
+                  required
+                  placeholder="your-project-id"
+                  value={form.firebaseConfig.projectId}
+                  onChange={(e) => updateProviderFirebaseField("firebase", "projectId", e.target.value)}
+                />
+                <FieldHint>Project Settings -&gt; General -&gt; Project ID</FieldHint>
+              </label>
+              <label>
+                App ID (appId) *
+                <input
+                  required
+                  placeholder="1:1234567890:web:..."
+                  value={form.firebaseConfig.appId}
+                  onChange={(e) => updateProviderFirebaseField("firebase", "appId", e.target.value)}
+                />
+                <FieldHint>Project Settings -&gt; General -&gt; Web app -&gt; appId</FieldHint>
+              </label>
+              <label>
+                Storage Bucket (storageBucket)
+                <input
+                  placeholder="your-project.firebasestorage.app"
+                  value={form.firebaseConfig.storageBucket}
+                  onChange={(e) => updateProviderFirebaseField("firebase", "storageBucket", e.target.value)}
+                />
+                <FieldHint>Project Settings -&gt; General -&gt; Web app -&gt; storageBucket</FieldHint>
+              </label>
+              <label>
+                Messaging Sender ID (messagingSenderId)
+                <input
+                  placeholder="1234567890"
+                  value={form.firebaseConfig.messagingSenderId}
+                  onChange={(e) => updateProviderFirebaseField("firebase", "messagingSenderId", e.target.value)}
+                />
+                <FieldHint>Project Settings -&gt; Cloud Messaging / Web app -&gt; messagingSenderId</FieldHint>
+              </label>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <main className="install-page">
@@ -980,38 +1411,10 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
             </div>
             <h1>First-Time Server Installation</h1>
             <p>
-              Choose and verify your database (SQLite, MySQL, PostgreSQL, Neon, Supabase, or Firebase), attach Google
-              Cloud Console OAuth for Google Sign-In, optionally restore a backup, and create your initial Super Admin.
+              Select one or more databases (SQLite, MySQL, PostgreSQL, Neon, Supabase, or Firebase). When multiple
+              databases are chosen, pick one as your Default (Primary) database and the rest automatically serve as
+              Backup databases.
             </p>
-          </div>
-          <div className="row-actions" style={{ flexShrink: 0, flexWrap: "wrap", gap: 8 }}>
-            <a
-              href="/download/school-fees-frontend.zip"
-              download="school-fees-frontend.zip"
-              className="action-button secondary-button"
-              style={{ textDecoration: "none" }}
-            >
-              <Download size={16} />
-              Frontend ZIP (dist)
-            </a>
-            <a
-              href="/download/school-fees-backend.zip"
-              download="school-fees-backend.zip"
-              className="action-button secondary-button"
-              style={{ textDecoration: "none" }}
-            >
-              <Download size={16} />
-              Backend-Only ZIP
-            </a>
-            <a
-              href="/download/school-fees-server.zip"
-              download="school-fees-server.zip"
-              className="action-button secondary-button"
-              style={{ textDecoration: "none" }}
-            >
-              <Download size={16} />
-              Combined Server ZIP
-            </a>
           </div>
         </header>
 
@@ -1105,280 +1508,100 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
                 <p className="success" style={{ marginBottom: 12 }}>{backendConnectOk}</p>
               )}
 
-              <div className="db-choice-grid">
-                {DB_PROVIDERS.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`db-choice-card ${provider === item.id ? "selected" : ""}`}
-                    onClick={() => selectProvider(item.id)}
-                  >
-                    <strong>{item.name}</strong>
-                    <small style={{ color: provider === item.id ? "var(--primary-strong)" : "var(--muted-strong)", fontWeight: 600 }}>
-                      {item.badge}
-                    </small>
-                    <small>{item.desc}</small>
-                  </button>
-                ))}
+              <div style={{ display: "grid", gap: 6 }}>
+                <small style={{ color: "var(--muted)", lineHeight: 1.4 }}>
+                  Click one or more databases below. If you select more than one database, you must pick one{" "}
+                  <strong>Default (Primary)</strong> database and all other selected databases will automatically be used
+                  for <strong>Backup</strong>.
+                </small>
+                <div className="db-choice-grid">
+                  {DB_PROVIDERS.map((item) => {
+                    const isSelected = selectedProviders.includes(item.id);
+                    const isDefault = defaultProvider === item.id;
+                    const isBackup = isSelected && defaultProvider && defaultProvider !== item.id;
+                    const needsChoice = isSelected && !defaultProvider && selectedProviders.length > 1;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`db-choice-card ${isSelected ? "selected" : ""}`}
+                        onClick={() => toggleProvider(item.id)}
+                      >
+                        <div className="db-choice-card-head">
+                          <strong>{item.name}</strong>
+                          {isDefault && <span className="db-role-pill is-default">Default</span>}
+                          {isBackup && <span className="db-role-pill is-backup">Backup</span>}
+                          {needsChoice && <span className="db-role-pill is-pending">Pick Role</span>}
+                        </div>
+                        <small style={{ color: isSelected ? "var(--primary-strong)" : "var(--muted-strong)", fontWeight: 600 }}>
+                          {item.badge}
+                        </small>
+                        <small>{item.desc}</small>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
-              {provider === "sqlite" ? (
-                <div style={{ display: "grid", gap: 10 }}>
-                  <label>
-                    Local SQLite File Path on Backend Server
-                    <input
-                      placeholder="data/school-fees.sqlite"
-                      value={dbForm.connectionUrl}
-                      onChange={(e) => updateDbField({ connectionUrl: e.target.value })}
-                    />
-                    <FieldHint>
-                      Managed directly by <code>backend/server.js</code>. Leave as{" "}
-                      <code>data/school-fees.sqlite</code> (default) or specify an absolute/relative{" "}
-                      <code>.sqlite</code> path on your server.
-                    </FieldHint>
-                  </label>
-                </div>
-              ) : provider !== "firebase" ? (
-                <>
-                  <div className="tabs" style={{ marginTop: 4 }}>
-                    <button
-                      type="button"
-                      className={inputMode === "uri" ? "active" : ""}
-                      onClick={() => {
-                        setTestResult(null);
-                        setTestError("");
-                        setInputMode("uri");
-                      }}
-                    >
-                      Connection URI
-                    </button>
-                    <button
-                      type="button"
-                      className={inputMode === "fields" ? "active" : ""}
-                      onClick={() => {
-                        setTestResult(null);
-                        setTestError("");
-                        setInputMode("fields");
-                      }}
-                    >
-                      Host &amp; Credentials
-                    </button>
+              {selectedProviders.length > 1 && (
+                <div className={`install-default-picker ${!defaultProvider ? "needs-choice" : ""}`}>
+                  <div style={{ display: "grid", gap: 3 }}>
+                    <strong style={{ fontSize: "0.95rem" }}>
+                      {defaultProvider
+                        ? "Default (Primary) Database Assigned"
+                        : "Choose Default (Primary) Database *"}
+                    </strong>
+                    <small style={{ color: "var(--muted)", lineHeight: 1.4 }}>
+                      {defaultProvider
+                        ? `${activeProviderMeta.name} is your Default (Primary) database. ${backupProviders.map((id) => DB_PROVIDERS.find((p) => p.id === id)?.name || id).join(", ")} will automatically receive Backup data.`
+                        : "You selected multiple databases. Choose which one should be the Default (Primary) database — the remaining selected database(s) will automatically be used for Backup."}
+                    </small>
                   </div>
-
-                  {inputMode === "uri" ? (
-                    <label>
-                      {activeProviderMeta.name} Connection String (URI) *
-                      <input
-                        type="password"
-                        required
-                        placeholder={activeProviderMeta.uriPlaceholder}
-                        value={dbForm.connectionUrl}
-                        onChange={(e) => updateDbField({ connectionUrl: e.target.value })}
-                      />
-                      <FieldHint>
-                        {provider === "neon" &&
-                          "Where to find: console.neon.tech -> Project Overview -> Connect -> turn Pooled connection ON -> copy postgresql://... string."}
-                        {provider === "supabase" &&
-                          "Where to find: app.supabase.com -> Project -> Connect -> URI -> select Session Pooler (5432) or Transaction Pooler (6543) & enter your DB password."}
-                        {provider === "postgres" &&
-                          "Where to find: From your PostgreSQL provider or local Postgres (format: postgresql://user:password@localhost:5432/school_fees)."}
-                        {provider === "mysql" &&
-                          "Where to find: From cPanel / Cloud SQL / local MySQL (format: mysql://user:password@localhost:3306/school_fees)."}
-                      </FieldHint>
-                    </label>
-                  ) : (
-                    <div className="install-two-col">
-                      <label>
-                        Database Host *
-                        <input
-                          required
-                          placeholder={provider === "mysql" ? "localhost or db.example.com" : "ep-xxx-pooler.aws.neon.tech"}
-                          value={dbForm.host}
-                          onChange={(e) => updateDbField({ host: e.target.value })}
-                        />
-                        <FieldHint>
-                          {provider === "neon"
-                            ? "Neon Connect -> Parameters -> PGHOST (use the -pooler hostname)."
-                            : provider === "supabase"
-                              ? "Supabase Settings -> Database -> Connection parameters -> Host (pooler.supabase.com)."
-                              : "Use localhost / 127.0.0.1 for local DB or your remote server IP/hostname."}
-                        </FieldHint>
-                      </label>
-                      <label>
-                        Port *
-                        <input
-                          required
-                          placeholder={activeProviderMeta.defaultPort}
-                          value={dbForm.port}
-                          onChange={(e) => updateDbField({ port: e.target.value })}
-                        />
-                        <FieldHint>
-                          Default port: {activeProviderMeta.defaultPort}. For Supabase pooler use 6543 or 5432.
-                        </FieldHint>
-                      </label>
-                      <label>
-                        Database Name *
-                        <input
-                          required
-                          placeholder={provider === "mysql" ? "school_fees" : "neondb"}
-                          value={dbForm.database}
-                          onChange={(e) => updateDbField({ database: e.target.value })}
-                        />
-                        <FieldHint>
-                          {provider === "neon"
-                            ? "Neon Dashboard -> Databases tab (default is neondb)."
-                            : provider === "supabase"
-                              ? "Supabase default database name is postgres."
-                              : "Name of your database (local databases are created automatically if missing)."}
-                        </FieldHint>
-                      </label>
-                      <label>
-                        Username *
-                        <input
-                          required
-                          placeholder={provider === "mysql" ? "root" : "postgres"}
-                          value={dbForm.username}
-                          onChange={(e) => updateDbField({ username: e.target.value })}
-                        />
-                        <FieldHint>
-                          {provider === "supabase"
-                            ? "Look in Connection parameters -> User (usually postgres.[project-ref])."
-                            : "Database role/user with CREATE TABLE and read/write rights."}
-                        </FieldHint>
-                      </label>
-                      <label style={{ gridColumn: "1 / -1" }}>
-                        Password *
-                        <input
-                          type="password"
-                          placeholder="Database password"
-                          value={dbForm.password}
-                          onChange={(e) => updateDbField({ password: e.target.value })}
-                        />
-                        <FieldHint>
-                          Password created for this database role (never stored in browser storage).
-                        </FieldHint>
-                      </label>
-                    </div>
-                  )}
-
-                  <label className="checkbox" style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
-                    <input
-                      type="checkbox"
-                      checked={dbForm.ssl}
-                      onChange={(e) => updateDbField({ ssl: e.target.checked })}
-                    />
-                    <span>Require SSL / TLS connection (recommended for cloud Neon/Supabase; disable for localhost)</span>
-                  </label>
-
-                  {provider === "supabase" && (
-                    <div className="install-two-col">
-                      <label>
-                        Supabase Project URL (optional)
-                        <input
-                          placeholder="https://xxxxx.supabase.co"
-                          value={dbForm.supabaseUrl}
-                          onChange={(e) => updateDbField({ supabaseUrl: e.target.value })}
-                        />
-                        <FieldHint>
-                          Where to find: Project Settings -&gt; Data API (or API) -&gt; Project URL.
-                        </FieldHint>
-                      </label>
-                      <label>
-                        Supabase Anon Public Key (optional)
-                        <input
-                          type="password"
-                          placeholder="eyJhbGci..."
-                          value={dbForm.supabaseAnonKey}
-                          onChange={(e) => updateDbField({ supabaseAnonKey: e.target.value })}
-                        />
-                        <FieldHint>
-                          Where to find: Project Settings -&gt; API Keys -&gt; anon / public key.
-                        </FieldHint>
-                      </label>
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div style={{ display: "grid", gap: 12 }}>
-                  <p className="notice">
-                    Paste your Firebase Web App snippet from{" "}
-                    <strong>console.firebase.google.com -&gt; Project Settings -&gt; General -&gt; Your apps</strong> to
-                    fill every field automatically.
-                  </p>
-                  <label>
-                    Quick Paste <code>firebaseConfig</code> snippet (optional)
-                    <textarea
-                      rows={4}
-                      placeholder={'const firebaseConfig = {\n  apiKey: "...",\n  authDomain: "...",\n  projectId: "...",\n  appId: "..."\n};'}
-                      value={firebaseSnippet}
-                      onChange={(e) => applyFirebaseSnippetText(e.target.value)}
-                      style={{ fontFamily: "monospace", fontSize: "12px" }}
-                    />
-                  </label>
-                  <div className="install-two-col">
-                    <label>
-                      Firebase API Key (apiKey) *
-                      <input
-                        required
-                        placeholder="AIzaSy..."
-                        value={dbForm.firebaseConfig.apiKey}
-                        onChange={(e) => updateFirebaseField("apiKey", e.target.value)}
-                      />
-                      <FieldHint>Project Settings -&gt; General -&gt; Web app -&gt; apiKey</FieldHint>
-                    </label>
-                    <label>
-                      Auth Domain (authDomain) *
-                      <input
-                        required
-                        placeholder="your-project.firebaseapp.com"
-                        value={dbForm.firebaseConfig.authDomain}
-                        onChange={(e) => updateFirebaseField("authDomain", e.target.value)}
-                      />
-                      <FieldHint>Project Settings -&gt; General -&gt; Web app -&gt; authDomain</FieldHint>
-                    </label>
-                    <label>
-                      Project ID (projectId) *
-                      <input
-                        required
-                        placeholder="your-project-id"
-                        value={dbForm.firebaseConfig.projectId}
-                        onChange={(e) => updateFirebaseField("projectId", e.target.value)}
-                      />
-                      <FieldHint>Project Settings -&gt; General -&gt; Project ID</FieldHint>
-                    </label>
-                    <label>
-                      App ID (appId) *
-                      <input
-                        required
-                        placeholder="1:1234567890:web:..."
-                        value={dbForm.firebaseConfig.appId}
-                        onChange={(e) => updateFirebaseField("appId", e.target.value)}
-                      />
-                      <FieldHint>Project Settings -&gt; General -&gt; Web app -&gt; appId</FieldHint>
-                    </label>
-                    <label>
-                      Storage Bucket (storageBucket)
-                      <input
-                        placeholder="your-project.firebasestorage.app"
-                        value={dbForm.firebaseConfig.storageBucket}
-                        onChange={(e) => updateFirebaseField("storageBucket", e.target.value)}
-                      />
-                      <FieldHint>Project Settings -&gt; General -&gt; Web app -&gt; storageBucket</FieldHint>
-                    </label>
-                    <label>
-                      Messaging Sender ID (messagingSenderId)
-                      <input
-                        placeholder="1234567890"
-                        value={dbForm.firebaseConfig.messagingSenderId}
-                        onChange={(e) => updateFirebaseField("messagingSenderId", e.target.value)}
-                      />
-                      <FieldHint>Project Settings -&gt; Cloud Messaging / Web app -&gt; messagingSenderId</FieldHint>
-                    </label>
+                  <div className="install-default-options" role="radiogroup" aria-label="Choose Default Primary Database">
+                    {selectedProviders.map((id) => {
+                      const meta = DB_PROVIDERS.find((p) => p.id === id) || { id, name: id };
+                      const isDef = defaultProvider === id;
+                      return (
+                        <label
+                          key={id}
+                          className={`install-default-option ${isDef ? "selected" : ""}`}
+                        >
+                          <input
+                            type="radio"
+                            name="defaultDbProvider"
+                            value={id}
+                            checked={isDef}
+                            onChange={() => chooseDefaultProvider(id)}
+                          />
+                          <span>{meta.name}</span>
+                          {isDef ? (
+                            <span className="db-role-pill is-default">Default</span>
+                          ) : defaultProvider ? (
+                            <span className="db-role-pill is-backup">Backup</span>
+                          ) : null}
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               )}
 
-              {provider !== "firebase" && (
+              {defaultProvider ? (
+                <div style={{ display: "grid", gap: 14 }}>
+                  {renderDbConfigSection(defaultProvider, { isDefault: true })}
+                  {backupProviders.map((backupId) =>
+                    renderDbConfigSection(backupId, { isDefault: false }),
+                  )}
+                </div>
+              ) : (
+                <div style={{ display: "grid", gap: 14 }}>
+                  {selectedProviders.map((selId) =>
+                    renderDbConfigSection(selId, { isDefault: false }),
+                  )}
+                </div>
+              )}
+
+              {defaultProvider && !selectedProviders.includes("firebase") && defaultProvider !== "firebase" && (
                 <div style={{ borderTop: "1px solid var(--line)", paddingTop: 14, display: "grid", gap: 10 }}>
                   <label className="checkbox" style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row", fontWeight: 600 }}>
                     <input
@@ -1392,57 +1615,60 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
                     />
                     <span>Pair Cloud Firestore Sync with {activeProviderMeta.name} (Pull Old Firebase Data &amp; Keep Synced)</span>
                   </label>
-                  {pairFirestoreSync && (
-                    <div style={{ display: "grid", gap: 10, padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "rgba(15, 23, 42, 0.02)" }}>
-                      <FieldHint>
-                        Optional: Paste your existing Firebase project config below so {activeProviderMeta.name} + SQLite Backup sync with your old Cloud Firestore data cleanly. You can also connect or pull from Firestore later in Super Admin Settings.
-                      </FieldHint>
-                      <label>
-                        Paste <code>firebaseConfig</code> snippet (auto-fills fields below)
-                        <textarea
-                          rows={3}
-                          placeholder={'const firebaseConfig = {\n  apiKey: "...",\n  authDomain: "...",\n  projectId: "...",\n  appId: "..."\n};'}
-                          value={firebaseSnippet}
-                          onChange={(e) => applyFirebaseSnippetText(e.target.value)}
-                          style={{ fontFamily: "monospace", fontSize: "12px" }}
-                        />
-                      </label>
-                      <div className="install-two-col">
+                  {pairFirestoreSync && (() => {
+                    const fbForm = getProviderForm("firebase");
+                    return (
+                      <div style={{ display: "grid", gap: 10, padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "rgba(15, 23, 42, 0.02)" }}>
+                        <FieldHint>
+                          Optional: Paste your existing Firebase project config below so {activeProviderMeta.name} + SQLite Backup sync with your old Cloud Firestore data cleanly. You can also connect or pull from Firestore later in Super Admin Settings.
+                        </FieldHint>
                         <label>
-                          Firebase API Key (apiKey)
-                          <input
-                            placeholder="AIzaSy..."
-                            value={dbForm.firebaseConfig.apiKey}
-                            onChange={(e) => updateFirebaseField("apiKey", e.target.value)}
+                          Paste <code>firebaseConfig</code> snippet (auto-fills fields below)
+                          <textarea
+                            rows={3}
+                            placeholder={'const firebaseConfig = {\n  apiKey: "...",\n  authDomain: "...",\n  projectId: "...",\n  appId: "..."\n};'}
+                            value={fbForm.firebaseSnippet}
+                            onChange={(e) => applyProviderFirebaseSnippet("firebase", e.target.value)}
+                            style={{ fontFamily: "monospace", fontSize: "12px" }}
                           />
                         </label>
-                        <label>
-                          Auth Domain (authDomain)
-                          <input
-                            placeholder="your-project.firebaseapp.com"
-                            value={dbForm.firebaseConfig.authDomain}
-                            onChange={(e) => updateFirebaseField("authDomain", e.target.value)}
-                          />
-                        </label>
-                        <label>
-                          Project ID (projectId)
-                          <input
-                            placeholder="your-project-id"
-                            value={dbForm.firebaseConfig.projectId}
-                            onChange={(e) => updateFirebaseField("projectId", e.target.value)}
-                          />
-                        </label>
-                        <label>
-                          App ID (appId)
-                          <input
-                            placeholder="1:1234567890:web:..."
-                            value={dbForm.firebaseConfig.appId}
-                            onChange={(e) => updateFirebaseField("appId", e.target.value)}
-                          />
-                        </label>
+                        <div className="install-two-col">
+                          <label>
+                            Firebase API Key (apiKey)
+                            <input
+                              placeholder="AIzaSy..."
+                              value={fbForm.firebaseConfig.apiKey}
+                              onChange={(e) => updateProviderFirebaseField("firebase", "apiKey", e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            Auth Domain (authDomain)
+                            <input
+                              placeholder="your-project.firebaseapp.com"
+                              value={fbForm.firebaseConfig.authDomain}
+                              onChange={(e) => updateProviderFirebaseField("firebase", "authDomain", e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            Project ID (projectId)
+                            <input
+                              placeholder="your-project-id"
+                              value={fbForm.firebaseConfig.projectId}
+                              onChange={(e) => updateProviderFirebaseField("firebase", "projectId", e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            App ID (appId)
+                            <input
+                              placeholder="1:1234567890:web:..."
+                              value={fbForm.firebaseConfig.appId}
+                              onChange={(e) => updateProviderFirebaseField("firebase", "appId", e.target.value)}
+                            />
+                          </label>
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
 
@@ -1487,15 +1713,20 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
               {testResult?.ok && (
                 <div style={{ display: "grid", gap: 8 }}>
                   <p className="success">
-                    Connected cleanly to {activeProviderMeta.name} in {testResult.latencyMs}ms (
-                    {provider === "firebase"
+                    Connected cleanly to Default DB ({activeProviderMeta.name}) in {testResult.latencyMs}ms (
+                    {defaultProvider === "firebase"
                       ? `Firebase Auth API verified • Firestore ${testResult.firestoreReachable ? "ready" : "checked"}`
                       : `permissions verified • ${testResult.existingTables || 0}/19 existing tables${testResult.databaseCreated ? " • local database created automatically" : ""}`}
                     {testResult.hasExistingUsers ? " • existing users detected" : ""}
                     {testResult.existingSuperAdminCount > 0
                       ? ` • ${testResult.existingSuperAdminCount} existing Super Admin(s) found`
                       : ""}
-                    {testResult.firestoreSyncVerified ? " • Cloud Firestore Sync verified" : ""}).
+                    {Array.isArray(testResult.backupResults) && testResult.backupResults.length > 0
+                      ? ` • Backup DB(s) verified: ${testResult.backupResults.map((b) => `${b.label} (${b.latencyMs}ms)`).join(", ")}`
+                      : ""}
+                    {testResult.firestoreSyncVerified && !selectedProviders.includes("firebase")
+                      ? " • Cloud Firestore Sync verified"
+                      : ""}).
                   </p>
                   {firebaseDomainMissing && (
                     <p className="notice" style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
@@ -1517,20 +1748,24 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
                     type="button"
                     className={testResult?.ok ? "secondary" : "primary"}
                     onClick={handleTestConnection}
-                    disabled={testBusy}
+                    disabled={testBusy || (selectedProviders.length > 1 && !defaultProvider)}
                   >
                     {testBusy ? (
                       <div className="loader loader-small" role="status" aria-label="Loading" />
                     ) : (
                       <Database size={16} />
                     )}
-                    {testBusy ? "Testing connection..." : "Test Database Connection (Required)"}
+                    {testBusy
+                      ? "Testing connection(s)..."
+                      : backupProviders.length > 0
+                        ? `Test Default & ${backupProviders.length} Backup DB Connection(s)`
+                        : "Test Database Connection (Required)"}
                   </button>
                   <button
                     type="button"
                     className="primary"
                     onClick={() => handleGoToStep(2)}
-                    disabled={!testResult?.ok || testBusy}
+                    disabled={!testResult?.ok || testBusy || !defaultProvider}
                   >
                     Next: Backup &amp; Restore
                   </button>
@@ -2210,7 +2445,13 @@ export function FirstInstallWizard({ installStatus, onInstalled, onRefreshInstal
                   <strong>Server Origin:</strong> {currentOrigin}
                 </li>
                 <li>
-                  <strong>Database Engine:</strong> {activeProviderMeta.name} ({activeProviderMeta.badge})
+                  <strong>Default (Primary) Database:</strong> {activeProviderMeta.name} ({activeProviderMeta.badge})
+                </li>
+                <li>
+                  <strong>Backup Database(s):</strong>{" "}
+                  {backupProviders.length > 0
+                    ? `${backupProviders.map((id) => DB_PROVIDERS.find((p) => p.id === id)?.name || id).join(", ")} + Local SQLite Backup`
+                    : "Local SQLite Backup & Failover"}
                 </li>
                 <li>
                   <strong>Connection Status:</strong> Verified live

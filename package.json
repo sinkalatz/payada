@@ -4,20 +4,17 @@
   "version": "1.0.0",
   "description": "Separated Frontend and Backend workspace for School Fees Manager",
   "type": "module",
-  "workspaces": [
-    "frontend",
-    "backend"
-  ],
   "scripts": {
-    "dev": "tsx backend/dev-gateway.ts",
-    "start": "tsx backend/dev-gateway.ts --prod",
-    "dev:frontend": "npm --workspace=frontend run dev",
-    "dev:backend": "npm --workspace=backend run dev",
-    "build:frontend": "npm --workspace=frontend run build",
-    "build": "npm --workspace=frontend run build",
-    "preview": "tsx backend/dev-gateway.ts --prod",
+    "postinstall": "npm --prefix frontend install --no-audit --no-fund && npm --prefix backend install --no-audit --no-fund",
+    "dev": "npm --prefix backend run gateway",
+    "start": "npm --prefix backend run gateway:prod",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "dev:backend": "npm --prefix backend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "build": "npm --prefix frontend run build",
+    "preview": "npm --prefix backend run gateway:prod",
     "clean": "rm -rf frontend/dist deploy school-fees-server school-fees-frontend school-fees-backend",
-    "package:deploy": "npm --workspace=backend run package:deploy",
-    "lint": "npm --workspace=frontend run lint && npm --workspace=backend run lint"
+    "package:deploy": "npm --prefix backend run package:deploy",
+    "lint": "npm --prefix frontend run lint && npm --prefix backend run lint"
   }
 }

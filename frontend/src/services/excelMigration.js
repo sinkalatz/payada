@@ -24,6 +24,7 @@ import {
   studentFeeSuspension,
   studentPromotionPayload,
 } from "../utils/appHelpers";
+import { parseSqlDumpToMigrationSheets } from "./sqlMigration";
 
 const TEMPLATE_VERSION = 3;
 
@@ -263,12 +264,13 @@ export async function downloadSchoolYearExcelTemplate({
   if (!targetSchoolId) throw new Error("Select a target school first.");
   const targetYear = Number(year);
   const currentCalYear = new Date().getFullYear();
+  const maxAllowedYear = currentCalYear + 1;
   if (!Number.isFinite(targetYear) || targetYear < 2000 || targetYear > 2100) {
     throw new Error("Enter a valid academic year.");
   }
-  if (targetYear > currentCalYear) {
+  if (targetYear > maxAllowedYear) {
     throw new Error(
-      `Cannot generate Excel migration for future academic year ${targetYear} (ahead of ${currentCalYear}). Start from an earlier or current academic year first and move forward.`,
+      `Cannot generate Excel migration for academic year ${targetYear}. The system supports up to one year ahead of ${currentCalYear} (maximum ${maxAllowedYear}).`,
     );
   }
   if (!includeFees && !includePayroll) {
@@ -360,7 +362,7 @@ export async function downloadSchoolYearExcelTemplate({
     { field: "Rule 3 - Blank Sheets", value: "Leave any worksheet empty (header row only) if you do not want to import records for that section." },
     { field: "Rule 4 - Automatic Linking", value: "Classes, Fee Names, Fee Structures, Students, and Employees are automatically linked by name/ID and stamped with your selected School ID & Academic Year on upload." },
     { field: "Rule 5 - Date Format", value: "Enter dates using YYYY-MM-DD (for example: 2026-02-15)." },
-    { field: "Rule 6 - Single-Year Workbook & Auto Fee Status", value: `Each Excel workbook holds data for ONE academic year only (${targetYear}). Always start migrating from the earliest/previous year first (never a future year ahead). Do not add Previous Year, Required Fees, Total Paid, or Fee Status columns—on upload, the system automatically computes each student's Fee Status by comparing Payments against Fee_Structure for ${targetYear} and offers to promote fee-cleared students to ${nextYear}.` },
+    { field: "Rule 6 - Single-Year Workbook & Auto Fee Status", value: `Each Excel workbook holds data for ONE academic year only (${targetYear}). You may migrate previous years, the current year, or up to one upcoming year (${maxAllowedYear}). Always start migrating from the earliest year first and move forward—on upload, the system automatically computes each student's Fee Status by comparing Payments against Fee_Structure for ${targetYear} and offers to promote fee-cleared students to ${nextYear}.` },
   ];
   instructionRows.forEach((item) => infoSheet.addRow(item));
 
@@ -787,6 +789,7 @@ export async function downloadSchoolYearExcelTemplate({
 
 const SHEET_ALIASES = {
   classes: ["classes", "class"],
+  routes: ["routes", "transport_routes", "transportroutes"],
   feeStructure: ["fee_structure", "feestructure", "fees", "feetypes", "fee_types"],
   students: ["students", "student"],
   payments: ["payments", "payment", "feepayments", "fee_payments"],
@@ -814,46 +817,31 @@ function sheetToAoa(workbook, sheetName) {
 }
 
 export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, targetYear }) {
-  if (!file) throw new Error("Choose an Excel (.xlsx or .xls) file first.");
+  if (!file) throw new Error("Choose an Excel (.xlsx, .xls) or SQL (.sql) migration file first.");
   const resolvedTargetYear = Number(targetYear);
   const currentCalYear = new Date().getFullYear();
+  const maxAllowedYear = currentCalYear + 1;
   if (!Number.isFinite(resolvedTargetYear) || resolvedTargetYear < 2000 || resolvedTargetYear > 2100) {
     throw new Error("Enter a valid target academic year before uploading.");
   }
-  if (resolvedTargetYear > currentCalYear) {
+  if (resolvedTargetYear > maxAllowedYear) {
     throw new Error(
-      `Cannot migrate academic year ${resolvedTargetYear} ahead of ${currentCalYear}. Migrations must start from an earlier/previous year first and move forward.`,
+      `Cannot migrate academic year ${resolvedTargetYear}. The system supports up to one year ahead of ${currentCalYear} (maximum ${maxAllowedYear}).`,
     );
   }
   if (file.size > 15 * 1024 * 1024) {
-    throw new Error("Excel migration workbook exceeds the 15MB size limit.");
+    throw new Error("Migration file exceeds the 15MB size limit.");
   }
   const ext = cleanStr(file.name).split(".").pop().toLowerCase();
-  if (!["xlsx", "xls"].includes(ext)) {
-    throw new Error("Please upload a valid .xlsx or .xls Excel migration workbook.");
-  }
-  const xlsxModule = await import("xlsx-js-style");
-  const XLSX = xlsxModule.default || xlsxModule;
-  loadedXlsx = XLSX;
-  const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: "array", cellDates: false });
-  if (!Array.isArray(workbook.SheetNames) || workbook.SheetNames.length === 0) {
-    throw new Error("The uploaded Excel workbook contains no worksheets.");
+  if (!["xlsx", "xls", "sql"].includes(ext)) {
+    throw new Error("Please upload a valid .xlsx, .xls Excel workbook or .sql migration file.");
   }
 
-  // Read optional hidden metadata
-  const meta = {};
-  const metaSheetName = findMatchingSheetName(workbook.SheetNames, ["_Migration_Meta", "Migration_Meta"]);
-  if (metaSheetName) {
-    const metaRows = sheetToAoa(workbook, metaSheetName);
-    metaRows.slice(1).forEach((r) => {
-      const k = cleanStr(r[0]);
-      if (k) meta[k] = cleanStr(r[1]);
-    });
-  }
-
-  const parsedSheets = {
+  const sourceFormat = ext === "sql" ? "sql" : "excel";
+  let meta = {};
+  let parsedSheets = {
     classes: [],
+    routes: [],
     feeStructure: [],
     students: [],
     payments: [],
@@ -862,43 +850,94 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
     payrollLoans: [],
     payrollRuns: [],
   };
-  const warnings = [];
+  let warnings = [];
   let totalSkippedRows = 0;
 
-  if (meta.schoolId && targetSchoolId && meta.schoolId !== targetSchoolId) {
-    warnings.push(
-      `This workbook was downloaded for "${meta.schoolName || meta.schoolId}", and will be imported into your selected school (${targetSchoolId}).`,
-    );
-  }
-  if (meta.year && targetYear && Number(meta.year) !== Number(targetYear)) {
-    warnings.push(
-      `This workbook was prepared for academic year ${meta.year}, and will be stamped with selected year ${targetYear}.`,
-    );
-  }
+  if (sourceFormat === "sql") {
+    const sqlText = await file.text();
+    const sqlRes = parseSqlDumpToMigrationSheets(sqlText, { targetYear: resolvedTargetYear });
+    meta = sqlRes.meta || {};
+    parsedSheets = sqlRes.parsedSheets;
+    warnings = sqlRes.warnings || [];
+    totalSkippedRows = sqlRes.totalSkippedRows || 0;
+  } else {
+    const xlsxModule = await import("xlsx-js-style");
+    const XLSX = xlsxModule.default || xlsxModule;
+    loadedXlsx = XLSX;
+    const buffer = await file.arrayBuffer();
+    const workbook = XLSX.read(buffer, { type: "array", cellDates: false });
+    if (!Array.isArray(workbook.SheetNames) || workbook.SheetNames.length === 0) {
+      throw new Error("The uploaded Excel workbook contains no worksheets.");
+    }
 
-  // 1. Classes
-  const classesSheet = findMatchingSheetName(workbook.SheetNames, SHEET_ALIASES.classes);
-  if (classesSheet) {
-    const rows = sheetToAoa(workbook, classesSheet);
-    if (rows.length > 1) {
-      const hm = buildHeaderLookup(rows[0]);
-      rows.slice(1).forEach((row) => {
-        const name = cleanStr(cellByAliases(row, hm, ["Class Name", "Name", "Class"]));
-        if (!name) {
-          totalSkippedRows += 1;
-          return;
-        }
-        const classCode = cleanStr(cellByAliases(row, hm, ["Class Code", "Code"]));
-        const rawIdx = cellByAliases(row, hm, ["Order Index", "Class Index", "Order"]);
-        const classIndex = rawIdx !== "" ? Number(rawIdx) : null;
-        parsedSheets.classes.push({
-          name,
-          classCode,
-          classIndex: Number.isFinite(classIndex) ? classIndex : null,
-        });
+    // Read optional hidden metadata
+    const metaSheetName = findMatchingSheetName(workbook.SheetNames, ["_Migration_Meta", "Migration_Meta"]);
+    if (metaSheetName) {
+      const metaRows = sheetToAoa(workbook, metaSheetName);
+      metaRows.slice(1).forEach((r) => {
+        const k = cleanStr(r[0]);
+        if (k) meta[k] = cleanStr(r[1]);
       });
     }
-  }
+
+    if (meta.schoolId && targetSchoolId && meta.schoolId !== targetSchoolId) {
+      warnings.push(
+        `This workbook was downloaded for "${meta.schoolName || meta.schoolId}", and will be imported into your selected school (${targetSchoolId}).`,
+      );
+    }
+    if (meta.year && targetYear && Number(meta.year) !== Number(targetYear)) {
+      warnings.push(
+        `This workbook was prepared for academic year ${meta.year}, and will be stamped with selected year ${targetYear}.`,
+      );
+    }
+
+    // 1. Classes
+    const classesSheet = findMatchingSheetName(workbook.SheetNames, SHEET_ALIASES.classes);
+    if (classesSheet) {
+      const rows = sheetToAoa(workbook, classesSheet);
+      if (rows.length > 1) {
+        const hm = buildHeaderLookup(rows[0]);
+        rows.slice(1).forEach((row) => {
+          const name = cleanStr(cellByAliases(row, hm, ["Class Name", "Name", "Class"]));
+          if (!name) {
+            totalSkippedRows += 1;
+            return;
+          }
+          const classCode = cleanStr(cellByAliases(row, hm, ["Class Code", "Code"]));
+          const rawIdx = cellByAliases(row, hm, ["Order Index", "Class Index", "Order"]);
+          const classIndex = rawIdx !== "" ? Number(rawIdx) : null;
+          parsedSheets.classes.push({
+            name,
+            classCode,
+            classIndex: Number.isFinite(classIndex) ? classIndex : null,
+          });
+        });
+      }
+    }
+
+    // 1b. Optional Routes sheet
+    const routesSheet = findMatchingSheetName(workbook.SheetNames, SHEET_ALIASES.routes);
+    if (routesSheet) {
+      const rows = sheetToAoa(workbook, routesSheet);
+      if (rows.length > 1) {
+        const hm = buildHeaderLookup(rows[0]);
+        rows.slice(1).forEach((row) => {
+          const name = capitalizeWords(cellByAliases(row, hm, ["Route Name", "Name", "Route"]));
+          if (!name) {
+            totalSkippedRows += 1;
+            return;
+          }
+          const routeCode = cleanStr(cellByAliases(row, hm, ["Route Code", "Code"]));
+          const rawIdx = cellByAliases(row, hm, ["Route Index", "Order Index", "Order"]);
+          const routeIndex = rawIdx !== "" ? Number(rawIdx) : null;
+          parsedSheets.routes.push({
+            name,
+            routeCode,
+            routeIndex: Number.isFinite(routeIndex) ? routeIndex : null,
+          });
+        });
+      }
+    }
 
   // 2. Fee_Structure
   const feeSheet = findMatchingSheetName(workbook.SheetNames, SHEET_ALIASES.feeStructure);
@@ -1180,9 +1219,11 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
       }
     }
   }
+  }
 
   const sheetsSummary = [
     { key: "classes", label: "Classes", count: parsedSheets.classes.length },
+    { key: "routes", label: "Transport Routes", count: (parsedSheets.routes || []).length },
     { key: "feeStructure", label: "Fee Structure & Banks", count: parsedSheets.feeStructure.length },
     { key: "students", label: "Students", count: parsedSheets.students.length },
     { key: "payments", label: "Fee Payments", count: parsedSheets.payments.length },
@@ -1195,9 +1236,13 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
   const totalValidRows = sheetsSummary.reduce((sum, item) => sum + item.count, 0);
   if (totalValidRows === 0) {
     throw new Error(
-      "No valid migration records found. Ensure you used the School & Year Excel template and replaced/added rows under the header.",
+      sourceFormat === "sql"
+        ? "No valid migration records found in the .sql file. Check that INSERT INTO statements match supported tables (classes, fee_structure, students, payments, etc.)."
+        : "No valid migration records found. Ensure you used the School & Year Excel template and replaced/added rows under the header.",
     );
   }
+
+  const canPromoteNextYear = resolvedTargetYear + 1 <= maxAllowedYear;
 
   // Evaluate required fees (Fee_Structure + DB feeTypes) vs paid amounts (Payments + DB payments)
   let feeAndPromotionAnalysis = null;
@@ -1572,7 +1617,7 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
                   : "Unpaid";
 
           const isActive = row.status !== "inactive";
-          const eligibleForPromotion = isActive && feeCompleted && !alreadyPromotedToNext;
+          const eligibleForPromotion = canPromoteNextYear && isActive && feeCompleted && !alreadyPromotedToNext;
 
           if (!hasConfiguredFees) noFeeConfigCount += 1;
           else if (feeCompleted) clearedCount += 1;
@@ -1615,6 +1660,8 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
           targetYear: resolvedYearNum,
           prevYear: prevYearNum,
           nextYear: nextYearNum,
+          canPromoteNextYear,
+          maxAllowedYear,
           totalStudentsEvaluated: studentAssessments.length,
           clearedCount,
           partialOrUnpaidCount,
@@ -1633,6 +1680,7 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
 
   return {
     filename: file.name,
+    sourceFormat,
     meta,
     sheetsSummary,
     parsedSheets,
@@ -1642,6 +1690,8 @@ export async function inspectSchoolYearExcelMigration(file, { targetSchoolId, ta
     feeAndPromotionAnalysis,
   };
 }
+
+export const inspectSchoolYearMigration = inspectSchoolYearExcelMigration;
 
 function parsePeriodsText(periodsText, fallbackAmount) {
   const clean = cleanStr(periodsText);
@@ -1689,23 +1739,28 @@ export async function executeSchoolYearExcelMigration({
   promotionOptions = null,
   onProgress,
 }) {
-  if (!preview?.parsedSheets) throw new Error("Inspect an Excel workbook before importing.");
+  if (!preview?.parsedSheets) throw new Error("Inspect an Excel or SQL migration file before importing.");
   const schoolId = cleanStr(targetSchoolId);
   const year = Number(targetYear);
   const currentCalYear = new Date().getFullYear();
+  const maxAllowedYear = currentCalYear + 1;
+  const sourceTag = preview.sourceFormat === "sql" ? "sql_migration" : "excel_migration";
   if (!schoolId) throw new Error("Select a target school first.");
   if (!Number.isFinite(year) || year < 2000 || year > 2100) {
     throw new Error("Enter a valid target academic year.");
   }
-  if (year > currentCalYear) {
+  if (year > maxAllowedYear) {
     throw new Error(
-      `Cannot import Excel migration for future academic year ${year} (ahead of ${currentCalYear}). Start from an earlier/previous academic year first and move forward.`,
+      `Cannot import migration for academic year ${year}. The system supports up to one year ahead of ${currentCalYear} (maximum ${maxAllowedYear}).`,
     );
   }
 
   const prevYear = year - 1;
   const nextYear = year + 1;
-  const shouldPromoteCleared = Boolean(promotionOptions?.enabled && Array.isArray(promotionOptions?.selectedKeys) && promotionOptions.selectedKeys.length > 0);
+  const canPromoteNextYear = nextYear <= maxAllowedYear;
+  const shouldPromoteCleared = Boolean(
+    canPromoteNextYear && promotionOptions?.enabled && Array.isArray(promotionOptions?.selectedKeys) && promotionOptions.selectedKeys.length > 0,
+  );
   const selectedPromoteKeySet = new Set(promotionOptions?.selectedKeys || []);
   const promotionClassByKey = promotionOptions?.targetClassesByKey || {};
 
@@ -1744,7 +1799,7 @@ export async function executeSchoolYearExcelMigration({
     getDocs(query(collection(db, "students"), where("schoolId", "==", schoolId), where("year", "==", prevYear))),
     shouldPromoteCleared ? getDocs(query(collection(db, "classes"), where("schoolId", "==", schoolId), where("year", "==", nextYear))) : Promise.resolve({ docs: [] }),
     shouldPromoteCleared ? getDocs(query(collection(db, "students"), where("schoolId", "==", schoolId), where("year", "==", nextYear))) : Promise.resolve({ docs: [] }),
-    shouldPromoteCleared ? getDoc(doc(db, "schools", schoolId)).catch(() => null) : Promise.resolve(null),
+    getDoc(doc(db, "schools", schoolId)).catch(() => null),
     getDocs(query(collection(db, "payrollEmployees"), where("schoolId", "==", schoolId))),
     getDocs(query(collection(db, "payrollSettings"), where("schoolId", "==", schoolId), where("year", "==", year))),
     getDocs(query(collection(db, "payrollLoans"), where("schoolId", "==", schoolId), where("year", "==", year))),
@@ -1929,7 +1984,7 @@ export async function executeSchoolYearExcelMigration({
         schoolId,
         year,
         academicYear: year,
-        importedVia: "excel_migration",
+        importedVia: sourceTag,
         createdAt: serverTimestamp(),
       });
     });
@@ -1978,7 +2033,7 @@ export async function executeSchoolYearExcelMigration({
         ...created,
         id: undefined,
         academicYear: year,
-        importedVia: "excel_migration",
+        importedVia: sourceTag,
         createdAt: serverTimestamp(),
       });
     });
@@ -2028,7 +2083,7 @@ export async function executeSchoolYearExcelMigration({
         year,
         academicYear: year,
         createdBy: profile?.uid || "",
-        importedVia: "excel_migration",
+        importedVia: sourceTag,
         createdAt: serverTimestamp(),
       });
     });
@@ -2089,7 +2144,7 @@ export async function executeSchoolYearExcelMigration({
       ops.push((batch) => {
         batch.set(ref, {
           ...payload,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
         });
       });
@@ -2097,11 +2152,45 @@ export async function executeSchoolYearExcelMigration({
     }
   });
 
+  // 2b. Routes for target year (from SQL/Excel routes + student routeName)
+  const schoolDataBase = schoolDocSnap?.exists?.() ? { id: schoolDocSnap.id, ...schoolDocSnap.data() } : null;
+  const workingYearRoutes = [...schoolRoutesForYear(schoolDataBase, year)];
+  const yearRouteByName = new Map(workingYearRoutes.map((r) => [normKey(r.name), r]));
+  let nextYearRouteMeta = nextRouteNumberMeta(workingYearRoutes);
+  let yearRoutesChanged = false;
+  const ensureYearRoute = (routeName, preferredCode = "", preferredIndex = null) => {
+    const cleanName = capitalizeWords(routeName);
+    const k = normKey(cleanName);
+    if (!k) return null;
+    if (yearRouteByName.has(k)) return yearRouteByName.get(k);
+    const routeIndex = Number.isFinite(preferredIndex) ? preferredIndex : nextYearRouteMeta.routeIndex;
+    const routeCode = cleanStr(preferredCode) || routeNumberLabel(routeIndex);
+    const createdRoute = {
+      id: makeSessionId(),
+      routeIndex,
+      routeCode,
+      name: cleanName,
+      year,
+      createdAt: Date.now(),
+    };
+    workingYearRoutes.push(createdRoute);
+    yearRouteByName.set(k, createdRoute);
+    if (!Number.isFinite(preferredIndex) || preferredIndex >= nextYearRouteMeta.routeIndex) {
+      nextYearRouteMeta = nextRouteNumberMeta(workingYearRoutes);
+    }
+    yearRoutesChanged = true;
+    return createdRoute;
+  };
+  (preview.parsedSheets.routes || []).forEach((r) => {
+    ensureYearRoute(r.name, r.routeCode, r.routeIndex);
+  });
+
   // 3. Students
   reportProgress(42, "Preparing students...");
   const importedStudentIdsSet = new Set();
   preview.parsedSheets.students.forEach((row, idx) => {
     const cls = ensureClass(row.className);
+    const matchedYearRoute = row.routeName ? ensureYearRoute(row.routeName) : null;
     const premKey = row.admissionNumber && row.admissionNumber !== "0" ? normKey(row.admissionNumber) : "";
     const nameClassKey = `${normKey(row.fullName)}|${cls.id}`;
     const existingStudent = (premKey && studentByPrem.get(premKey)) || studentByNameClass.get(nameClassKey);
@@ -2132,7 +2221,8 @@ export async function executeSchoolYearExcelMigration({
       stream: row.stream || "A",
       guardianName: row.guardianName,
       phone: row.phone,
-      routeName: row.routeName,
+      routeName: matchedYearRoute?.name || row.routeName,
+      ...(matchedYearRoute ? { routeId: matchedYearRoute.id, routeCode: matchedYearRoute.routeCode } : {}),
       status: row.status || "active",
       schoolId,
       year,
@@ -2166,10 +2256,10 @@ export async function executeSchoolYearExcelMigration({
         batch.set(ref, {
           ...payload,
           ...(isPromotedFromPrior ? { promotedAt: serverTimestamp() } : {}),
-          routeId: "",
-          routeCode: "",
+          routeId: matchedYearRoute?.id || "",
+          routeCode: matchedYearRoute?.routeCode || "",
           importedFrom: preview.filename,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
         });
       });
@@ -2217,7 +2307,7 @@ export async function executeSchoolYearExcelMigration({
           ...student,
           id: undefined,
           importedFrom: preview.filename,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
         });
       });
@@ -2268,7 +2358,7 @@ export async function executeSchoolYearExcelMigration({
           ...feeType,
           id: undefined,
           academicYear: year,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
         });
       });
@@ -2320,7 +2410,7 @@ export async function executeSchoolYearExcelMigration({
         batch.set(ref, {
           ...payPayload,
           importedFrom: preview.filename,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
         });
       });
@@ -2392,7 +2482,7 @@ export async function executeSchoolYearExcelMigration({
       ops.push((batch) => {
         batch.set(ref, {
           ...payload,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
           createdBy: profile?.uid || "",
         });
@@ -2468,7 +2558,7 @@ export async function executeSchoolYearExcelMigration({
       ops.push((batch) => {
         batch.set(ref, {
           ...payload,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
           createdBy: profile?.uid || "",
         });
@@ -2520,7 +2610,7 @@ export async function executeSchoolYearExcelMigration({
       batch.set(ref, {
         ...emp,
         id: undefined,
-        importedVia: "excel_migration",
+        importedVia: sourceTag,
         createdAt: serverTimestamp(),
         createdBy: profile?.uid || "",
       });
@@ -2569,7 +2659,7 @@ export async function executeSchoolYearExcelMigration({
       ops.push((batch) => {
         batch.set(ref, {
           ...payload,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
           createdBy: profile?.uid || "",
         });
@@ -2629,7 +2719,7 @@ export async function executeSchoolYearExcelMigration({
       ops.push((batch) => {
         batch.set(ref, {
           ...payload,
-          importedVia: "excel_migration",
+          importedVia: sourceTag,
           createdAt: serverTimestamp(),
           createdBy: profile?.uid || "",
         });
@@ -2813,11 +2903,34 @@ export async function executeSchoolYearExcelMigration({
         if (schoolRoutesChanged) {
           nextSchoolPatch.routesByYear = {
             ...(schoolData.routesByYear || {}),
+            ...(yearRoutesChanged ? { [String(year)]: workingYearRoutes } : {}),
             [String(nextYear)]: workingNextRoutes,
           };
         }
         await updateDoc(doc(db, "schools", schoolId), nextSchoolPatch).catch(() => {});
       }
+    }
+  }
+
+  // Ensure imported year & routes are registered on the school document so year +1 or prior years appear immediately
+  if (schoolDataBase) {
+    const existingAcademicYears = Array.isArray(schoolDataBase.academicYears)
+      ? schoolDataBase.academicYears.map(Number).filter(Number.isFinite)
+      : [];
+    const needBaseYearUpdate = !existingAcademicYears.includes(year);
+    const needRoutesUpdate = yearRoutesChanged && !(promotedCount > 0 && shouldPromoteCleared);
+    if (needBaseYearUpdate || needRoutesUpdate) {
+      const schoolPatch = { updatedAt: serverTimestamp() };
+      if (needBaseYearUpdate) {
+        schoolPatch.academicYears = Array.from(new Set([...existingAcademicYears, year])).sort((a, b) => a - b);
+      }
+      if (needRoutesUpdate) {
+        schoolPatch.routesByYear = {
+          ...(schoolDataBase.routesByYear || {}),
+          [String(year)]: workingYearRoutes,
+        };
+      }
+      await updateDoc(doc(db, "schools", schoolId), schoolPatch).catch(() => {});
     }
   }
 
@@ -2839,15 +2952,16 @@ export async function executeSchoolYearExcelMigration({
 
   if (profile?.uid) {
     await addDoc(collection(db, "activityLogs"), {
-      action: "migration.excel_imported",
+      action: preview.sourceFormat === "sql" ? "migration.sql_imported" : "migration.excel_imported",
       actorUid: profile.uid,
       actorEmail: profile.email || "",
       actorName: profile.name || profile.email || "",
       actorRole: profile.role || "super_admin",
       schoolId,
-      entity: "excelMigration",
+      entity: "schoolMigration",
       details: {
         filename: preview.filename,
+        sourceFormat: preview.sourceFormat || "excel",
         year,
         mode,
         totalCreated,
@@ -2860,10 +2974,11 @@ export async function executeSchoolYearExcelMigration({
     }).catch(() => {});
   }
 
-  reportProgress(100, "Excel migration completed.");
+  reportProgress(100, preview.sourceFormat === "sql" ? "SQL migration completed." : "Excel migration completed.");
   return {
     schoolId,
     year,
+    sourceFormat: preview.sourceFormat || "excel",
     totalCreated,
     totalUpdated,
     totalSkipped,

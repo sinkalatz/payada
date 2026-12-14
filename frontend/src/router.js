@@ -26,23 +26,35 @@ export const PAGE_TO_PATH = {
 };
 
 export const ADMIN_TAB_TO_PATH = {
+  users: "/users/manage",
   overview: "/users/manage",
   register: "/users/manage/register",
   approvals: "/users/manage/approvals",
   tokens: "/users/manage/tokens",
   schools: "/users/manage/schools",
   logs: "/users/manage/logs",
-  backup: "/users/manage/backup",
   whatsapp: "/users/manage/whatsapp",
+  migration: "/users/manage/migration",
+  backup: "/users/manage/backup",
+  database: "/users/manage/database",
 };
 
 const PATH_TO_PAGE = Object.fromEntries(
   Object.entries(PAGE_TO_PATH).map(([pageKey, routePath]) => [routePath, pageKey]),
 );
 
-const PATH_TO_ADMIN_TAB = Object.fromEntries(
-  Object.entries(ADMIN_TAB_TO_PATH).map(([tabKey, routePath]) => [routePath, tabKey]),
-);
+const PATH_TO_ADMIN_TAB = {
+  "/users/manage": "users",
+  "/users/manage/register": "register",
+  "/users/manage/approvals": "approvals",
+  "/users/manage/tokens": "tokens",
+  "/users/manage/schools": "schools",
+  "/users/manage/logs": "logs",
+  "/users/manage/whatsapp": "whatsapp",
+  "/users/manage/migration": "migration",
+  "/users/manage/backup": "backup",
+  "/users/manage/database": "database",
+};
 
 const PRE_AUTH_PATHS = new Set([
   "/login",

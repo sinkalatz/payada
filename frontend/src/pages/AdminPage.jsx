@@ -1,17 +1,17 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Building2, Check, Copy, Database, Download, FileDown, KeyRound, MessageCircle, Pencil, Plus, RefreshCw, Server, SlidersHorizontal, Upload } from "lucide-react";
+import { Building2, Check, Copy, Database, Download, FileDown, KeyRound, MessageCircle, Pencil, Plus, RefreshCw, Search, Server, SlidersHorizontal, Upload } from "lucide-react";
 import { addDoc, collection, db, deleteDoc, doc, downloadSqliteBackupFile, fetchMirrorSyncStatus, fetchNeonSchemaInfo, generateExternalMigrationSql, getConfiguredBackendUrl, getCurrentSyncProgress, getInstallStatus, getNeonStatus, initializeNeonTables, onSnapshot, query, subscribeSyncProgress, switchDatabaseEngine, serverTimestamp, setDoc, testBackendConnection, testInstallConnection, unifiedSignOut, updateAdminAuthConfig, updateDoc } from "../services/dbClient";
 import { isFirebaseReady, parseFirebaseConfigSnippet } from "../services/firebase";
-import { Loader, Modal, Panel, DataTable, SyncProgressCard } from "../components/UiPrimitives";
+import { ListSkeleton, Loader, Modal, Panel, DataTable, SyncProgressCard } from "../components/UiPrimitives";
+import { GitUpdateCard } from "../components/GitUpdateManager";
 import { formatByteSize, inspectBackupFile, restoreBackupBundle, runDatabaseBackup, runSystemBackup, triggerBlobDownload } from "../services/backup";
 import { downloadSchoolYearExcelTemplate, executeSchoolYearExcelMigration, inspectSchoolYearExcelMigration } from "../services/excelMigration";
+import { downloadSchoolYearSqlTemplate } from "../services/sqlMigration";
 import {
   DEFAULT_WHATSAPP_TEMPLATE,
   currentYear,
   schoolRoleOptions,
   superRoleOptions,
-  downloadDeployArchiveFile,
-  downloadDeploySystemZipFile,
   currentAcademicYear,
   tokenDeadline,
   formatCountdown,
@@ -370,11 +370,18 @@ export function SchoolAccessTokensPanel({ schools, schoolId = "", schoolById, pr
   );
 }
 
-export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = null, users, activityLogs, profile, activeYear, availableYears }) {
+export function SuperAdminBackupPanel(props) {
+  if (props?.profile?.role !== "super_admin") {
+    return null;
+  }
+  return <SuperAdminBackupPanelInner {...props} />;
+}
+
+function SuperAdminBackupPanelInner({ schools, schoolId = "", currentSchool = null, users = [], activityLogs = [], profile, activeYear, availableYears, section = "backup" }) {
   const [busyMode, setBusyMode] = useState("");
   const [backupMessage, setBackupMessage] = useState("");
   const [backupError, setBackupError] = useState("");
-  const [dbStatus, setDbStatus] = useState({ loading: true, provider: "none", sqlConfigured: false, schemaReady: false, error: "" });
+  const [dbStatus, setDbStatus] = useState({ loading: section !== "migration", provider: "none", sqlConfigured: false, schemaReady: false, error: "" });
   const [googleClientId, setGoogleClientId] = useState("");
   const [restorePreview, setRestorePreview] = useState(null);
   const [restoreMode, setRestoreMode] = useState("merge");
@@ -409,8 +416,9 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
   });
   const [migResult, setMigResult] = useState(null);
   const [migCopied, setMigCopied] = useState(false);
+  const maxMigYear = currentYear + 1;
   const [excelMigSchoolId, setExcelMigSchoolId] = useState(() => schoolId || schools[0]?.id || "");
-  const [excelMigYear, setExcelMigYear] = useState(() => String(Math.min(Number(activeYear || currentYear), currentYear)));
+  const [excelMigYear, setExcelMigYear] = useState(() => String(Math.min(Number(activeYear || currentYear), currentYear + 1)));
   const [excelMigIncludeFees, setExcelMigIncludeFees] = useState(true);
   const [excelMigIncludePayroll, setExcelMigIncludePayroll] = useState(true);
   const [excelMigMode, setExcelMigMode] = useState("merge");
@@ -438,7 +446,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
 
   useEffect(() => {
     if (activeYear) {
-      setExcelMigYear(String(Math.min(Number(activeYear), currentYear)));
+      setExcelMigYear(String(Math.min(Number(activeYear), currentYear + 1)));
       setMigYear(String(activeYear));
     }
   }, [activeYear]);
@@ -479,6 +487,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
   }
 
   useEffect(() => {
+    if (section === "migration") return undefined;
     refreshDbStatus(true);
     function handleDatabasesSynced(event) {
       refreshDbStatus(true);
@@ -488,7 +497,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
     }
     window.addEventListener("sfs-databases-synced", handleDatabasesSynced);
     return () => window.removeEventListener("sfs-databases-synced", handleDatabasesSynced);
-  }, []);
+  }, [section]);
 
   async function handleDatabaseBackup() {
     if (busyMode) return;
@@ -535,23 +544,6 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       );
     } catch (err) {
       setBackupError(err?.message || "Failed to create system backup.");
-    } finally {
-      setBusyMode("");
-    }
-  }
-
-  async function handleDownloadDeployZip(target = "server") {
-    if (busyMode) return;
-    const modeKey =
-      target === "frontend" ? "frontend_zip" : target === "backend" ? "backend_zip" : "deploy_zip";
-    setBusyMode(modeKey);
-    setBackupMessage("");
-    setBackupError("");
-    try {
-      const res = await downloadDeployArchiveFile(target);
-      setBackupMessage(`Downloaded ${res.filename} (${formatByteSize(res.sizeBytes)}).`);
-    } catch (err) {
-      setBackupError(err?.message || "Failed to download deployment ZIP.");
     } finally {
       setBusyMode("");
     }
@@ -816,11 +808,12 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       currentYear - 2,
       currentYear - 1,
       currentYear,
+      maxMigYear,
     ]
       .map((y) => Number(y))
-      .filter((y) => Number.isFinite(y) && y >= 2000 && y <= currentYear);
+      .filter((y) => Number.isFinite(y) && y >= 2000 && y <= maxMigYear);
     return Array.from(new Set(baseYears)).sort((a, b) => a - b);
-  }, [selectedExcelSchool, availableYears, activeYear]);
+  }, [selectedExcelSchool, availableYears, activeYear, maxMigYear]);
 
   async function handleDownloadExcelTemplate(templateMode) {
     if (busyMode) return;
@@ -833,9 +826,9 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       setExcelMigError("Enter a valid academic year (e.g., 2026).");
       return;
     }
-    if (targetYr > currentYear) {
+    if (targetYr > maxMigYear) {
       setExcelMigError(
-        `Cannot use future academic year ${targetYr} ahead of ${currentYear}. Excel migration must start from an earlier/previous academic year first and move forward.`,
+        `Cannot use academic year ${targetYr}. The system supports up to one year ahead of ${currentYear} (maximum ${maxMigYear}).`,
       );
       return;
     }
@@ -866,12 +859,56 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
     }
   }
 
+  async function handleDownloadSqlTemplate(templateMode) {
+    if (busyMode) return;
+    if (!selectedExcelSchool?.id) {
+      setExcelMigError("Select a target school before downloading a SQL file.");
+      return;
+    }
+    const targetYr = Number(excelMigYear);
+    if (!Number.isFinite(targetYr) || targetYr < 2000 || targetYr > 2100) {
+      setExcelMigError("Enter a valid academic year (e.g., 2026).");
+      return;
+    }
+    if (targetYr > maxMigYear) {
+      setExcelMigError(
+        `Cannot use academic year ${targetYr}. The system supports up to one year ahead of ${currentYear} (maximum ${maxMigYear}).`,
+      );
+      return;
+    }
+    if (!excelMigIncludeFees && !excelMigIncludePayroll) {
+      setExcelMigError("Select at least one migration scope (School Fees or Payroll).");
+      return;
+    }
+    setBusyMode(templateMode === "existing" ? "sql_export" : "sql_template");
+    setExcelMigError("");
+    setExcelMigMessage("");
+    try {
+      const res = await downloadSchoolYearSqlTemplate({
+        school: selectedExcelSchool,
+        year: targetYr,
+        mode: templateMode,
+        includeFees: excelMigIncludeFees,
+        includePayroll: excelMigIncludePayroll,
+      });
+      setExcelMigMessage(
+        templateMode === "existing"
+          ? `Downloaded SQL data export "${res.filename}" with CREATE TABLE and INSERT data for ${res.schoolName} (${res.year}).`
+          : `Downloaded sample SQL file "${res.filename}" with CREATE TABLE schemas and sample INSERT data for ${res.schoolName} (${res.year}).`,
+      );
+    } catch (err) {
+      setExcelMigError(err?.message || "Failed to generate SQL migration file.");
+    } finally {
+      setBusyMode("");
+    }
+  }
+
   async function handleSelectExcelMigrationFile(event) {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
     if (!selectedExcelSchool?.id) {
-      setExcelMigError("Select a target school before uploading an Excel workbook.");
+      setExcelMigError("Select a target school before uploading a migration file.");
       return;
     }
     const targetYr = Number(excelMigYear);
@@ -879,9 +916,9 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       setExcelMigError("Enter a valid target academic year before uploading.");
       return;
     }
-    if (targetYr > currentYear) {
+    if (targetYr > maxMigYear) {
       setExcelMigError(
-        `Cannot upload for future academic year ${targetYr} ahead of ${currentYear}. Excel migration must start from an earlier/previous academic year first and move forward.`,
+        `Cannot upload for academic year ${targetYr}. The system supports up to one year ahead of ${currentYear} (maximum ${maxMigYear}).`,
       );
       return;
     }
@@ -911,7 +948,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       setExcelMigPromoteEnabled(false);
       setExcelMigPromoteSelectedKeys([]);
       setExcelMigPromoteClassMap({});
-      setExcelMigError(err?.message || "Could not read Excel migration workbook.");
+      setExcelMigError(err?.message || "Could not read migration file.");
     } finally {
       setBusyMode("");
     }
@@ -928,9 +965,9 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       setExcelMigError("Enter a valid target academic year.");
       return;
     }
-    if (targetYr > currentYear) {
+    if (targetYr > maxMigYear) {
       setExcelMigError(
-        `Cannot import for future academic year ${targetYr} ahead of ${currentYear}. Excel migration must start from an earlier/previous academic year first and move forward.`,
+        `Cannot import for academic year ${targetYr}. The system supports up to one year ahead of ${currentYear} (maximum ${maxMigYear}).`,
       );
       return;
     }
@@ -941,10 +978,11 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
         return;
       }
     }
+    const fmtLabel = excelMigPreview.sourceFormat === "sql" ? "SQL" : "Excel";
     setBusyMode("excel_import");
     setExcelMigError("");
     setExcelMigMessage("");
-    setExcelMigProgress({ percent: 4, message: "Preparing Excel import..." });
+    setExcelMigProgress({ percent: 4, message: `Preparing ${fmtLabel} import...` });
     try {
       const res = await executeSchoolYearExcelMigration({
         preview: excelMigPreview,
@@ -964,7 +1002,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       const promotedNote = res.promotedCount > 0
         ? ` • ${res.promotedCount} fee-cleared student(s) promoted to ${res.promotedYear}`
         : "";
-      const summaryMsg = `Excel migration completed for ${selectedExcelSchool.name} (${res.year}): ${res.totalCreated} created, ${res.totalUpdated} updated, ${res.totalSkipped} skipped${promotedNote}.`;
+      const summaryMsg = `${fmtLabel} migration completed for ${selectedExcelSchool.name} (${res.year}): ${res.totalCreated} created, ${res.totalUpdated} updated, ${res.totalSkipped} skipped${promotedNote}.`;
       setExcelMigMessage(summaryMsg);
       setBackupMessage(summaryMsg);
       setExcelMigPreview(null);
@@ -972,7 +1010,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
       setExcelMigPromoteSelectedKeys([]);
       setExcelMigPromoteClassMap({});
     } catch (err) {
-      setExcelMigError(err?.message || "Failed to import Excel migration workbook.");
+      setExcelMigError(err?.message || `Failed to import ${fmtLabel} migration file.`);
     } finally {
       setBusyMode("");
       setExcelMigProgress(null);
@@ -980,14 +1018,24 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
   }
 
   const isSqlLive = dbStatus.provider !== "firebase" && dbStatus.provider !== "none" && dbStatus.schemaReady;
+  const showDatabaseSection = section === "database" || section === "all";
+  const showBackupSection = section === "backup" || section === "all";
+  const showMigrationSection = section === "migration" || section === "all";
+  const panelTitle =
+    section === "migration"
+      ? "School & Academic Year Migration (Excel & SQL)"
+      : section === "database"
+        ? "Database Engine, Sync & System Settings"
+        : "Backup, Restore & Deployment Archives";
 
   return (
-    <Panel title="Backup, Restore & Sign-In Settings" className="full-span">
+    <Panel title={panelTitle} className="full-span">
       <div className="backup-panel-body">
+        {showDatabaseSection && (
         <div className="backup-button-grid">
           <div className="backup-card">
             <div>
-              <strong>Active Primary Database</strong>
+              <strong>Active Primary (Default) Database</strong>
               <small>
                 <strong>Engine:</strong> {mirrorInfo?.primaryLabel || dbStatus.provider || <span className="loading-inline"><Loader small /> Checking...</span>}
                 <br />
@@ -1019,6 +1067,20 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
               </small>
             </div>
           </div>
+          {(mirrorInfo?.backupDatabases || []).map((bDb, idx) => (
+            <div className="backup-card" key={`${bDb.provider}-${idx}`}>
+              <div>
+                <strong>Backup Database #{idx + 1}</strong>
+                <small>
+                  <strong>Engine:</strong> {bDb.label}
+                  <br />
+                  <strong>Target:</strong> <code>{bDb.targetSummary}</code>
+                  <br />
+                  <strong>Role:</strong> {bDb.roleLabel || "Automatic Backup Replica"}
+                </small>
+              </div>
+            </div>
+          ))}
           <div className="backup-card">
             <div>
               <strong>Cloud Firestore Sync Partner</strong>
@@ -1036,11 +1098,35 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
             </div>
           </div>
         </div>
+        )}
 
+        {showBackupSection && (
+        <>
         <p className="notice">
-          Download compressed ZIP backups of school records and configuration, or restore an existing backup (.zip / .json)
-          with exact record IDs preserved across all 19 collections.
+          Super Admin only: download compressed ZIP backups of school records and configuration, or restore an existing
+          backup (.zip / .json) with exact record IDs preserved across all 19 collections.
         </p>
+        {Array.isArray(mirrorInfo?.backupDatabases) && mirrorInfo.backupDatabases.length > 0 && (
+          <div className="backup-restore-card">
+            <div className="restore-header-row">
+              <div>
+                <strong>Configured Multi-Database Backup Targets ({mirrorInfo.backupDatabases.length})</strong>
+                <small>
+                  Default Primary DB: <strong>{mirrorInfo?.primaryLabel || dbStatus.provider}</strong> (
+                  <code>{mirrorInfo?.primaryTarget || "Configured"}</code>). Secondary databases automatically replicated
+                  for backup:{" "}
+                  {mirrorInfo.backupDatabases.map((b, idx) => (
+                    <span key={`${b.provider}-${idx}`}>
+                      {idx > 0 ? ", " : ""}
+                      <strong>{b.label}</strong> (<code>{b.targetSummary}</code>)
+                    </span>
+                  ))}
+                  .
+                </small>
+              </div>
+            </div>
+          </div>
+        )}
         <div className="backup-button-grid">
           <div className="backup-card">
             <div>
@@ -1070,51 +1156,6 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
             >
               {busyMode === "system" ? <Loader small /> : <Server size={17} />}
               {busyMode === "system" ? "Backing up system..." : "Backup System"}
-            </button>
-          </div>
-          <div className="backup-card">
-            <div>
-              <strong>Frontend ZIP (<code>dist/</code>)</strong>
-              <small>Standalone built frontend (<code>school-fees-frontend.zip</code>) for Nginx, Apache, or static hosting.</small>
-            </div>
-            <button
-              type="button"
-              className="action-button secondary-button"
-              onClick={() => handleDownloadDeployZip("frontend")}
-              disabled={Boolean(busyMode)}
-            >
-              {busyMode === "frontend_zip" ? <Loader small /> : <FileDown size={17} />}
-              {busyMode === "frontend_zip" ? "Downloading..." : "Download Frontend ZIP"}
-            </button>
-          </div>
-          <div className="backup-card">
-            <div>
-              <strong>Backend ZIP (<code>backend/</code>)</strong>
-              <small>Standalone Node.js API server (<code>school-fees-backend.zip</code>) ready to deploy on your server.</small>
-            </div>
-            <button
-              type="button"
-              className="action-button secondary-button"
-              onClick={() => handleDownloadDeployZip("backend")}
-              disabled={Boolean(busyMode)}
-            >
-              {busyMode === "backend_zip" ? <Loader small /> : <Server size={17} />}
-              {busyMode === "backend_zip" ? "Downloading..." : "Download Backend ZIP"}
-            </button>
-          </div>
-          <div className="backup-card">
-            <div>
-              <strong>Combined Server ZIP</strong>
-              <small>All-in-one package (<code>school-fees-server.zip</code>) with separated <code>frontend/dist/</code> + <code>backend/</code>.</small>
-            </div>
-            <button
-              type="button"
-              className="action-button secondary-button"
-              onClick={() => handleDownloadDeployZip("server")}
-              disabled={Boolean(busyMode)}
-            >
-              {busyMode === "deploy_zip" ? <Loader small /> : <FileDown size={17} />}
-              {busyMode === "deploy_zip" ? "Downloading ZIP..." : "Download Combined ZIP"}
             </button>
           </div>
         </div>
@@ -1210,11 +1251,38 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
         <div className="backup-restore-card">
           <div className="restore-header-row">
             <div>
-              <strong>School &amp; Academic Year Excel Migration (Download Template &amp; Upload Data)</strong>
+              <strong>Local SQLite Backup Archive</strong>
               <small>
-                Start from the earliest/previous academic year first and move forward (future years are not allowed). Each Excel
-                workbook holds one academic year only—on upload, the system automatically calculates each student&apos;s Fee Status from
-                Payments against Fee_Structure and offers to promote fee-cleared students to the next year.
+                All records are continuously mirrored locally ({mirrorInfo?.totalMirroredRecords ?? 0} records
+                {mirrorInfo?.fileSizeBytes ? `, ${formatByteSize(mirrorInfo.fileSizeBytes)}` : ""}).
+              </small>
+            </div>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="action-button secondary-button"
+                onClick={handleDownloadSqliteBackup}
+                disabled={Boolean(busyMode)}
+              >
+                {busyMode === "mirror_download" ? <Loader small /> : <Download size={15} />}
+                {busyMode === "mirror_download" ? "Preparing..." : "Download .sqlite"}
+              </button>
+            </div>
+          </div>
+        </div>
+        </>
+        )}
+
+        {showMigrationSection && (
+        <div className="backup-restore-card">
+          <div className="restore-header-row">
+            <div>
+              <strong>School &amp; Academic Year Migration (Excel .xlsx &amp; SQL .sql)</strong>
+              <small>
+                Migrate data from a previous system using Excel (<code>.xlsx</code>) or SQL (<code>.sql</code>) files. Download our
+                sample SQL file (includes <code>CREATE TABLE</code> definitions and sample <code>INSERT</code> data) or Excel
+                template. Supports past years, the current year ({currentYear}), and up to one upcoming year ({maxMigYear})—on
+                upload, the system automatically computes each student&apos;s Fee Status from Payments vs Fee_Structure.
               </small>
             </div>
           </div>
@@ -1236,16 +1304,16 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
               </select>
             </label>
             <label>
-              Target Academic Year (Earlier Year First)
+              Target Academic Year (Up to {maxMigYear})
               <input
                 type="number"
                 min={2000}
-                max={currentYear}
+                max={maxMigYear}
                 list="excel-mig-year-options"
                 value={excelMigYear}
                 onChange={(e) => setExcelMigYear(e.target.value)}
                 disabled={Boolean(busyMode)}
-                placeholder={String(Math.min(Number(activeYear || currentYear), currentYear))}
+                placeholder={String(Math.min(Number(activeYear || currentYear), maxMigYear))}
               />
               <datalist id="excel-mig-year-options">
                 {excelYearOptions.map((yr) => (
@@ -1263,7 +1331,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
                 onChange={(e) => setExcelMigIncludeFees(e.target.checked)}
                 disabled={Boolean(busyMode)}
               />
-              <span>Include School Fees (Classes, Fee Structure, Students, Payments)</span>
+              <span>Include School Fees (Classes, Routes, Fee Structure, Students, Payments)</span>
             </label>
             <label>
               <input
@@ -1284,7 +1352,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
               disabled={Boolean(busyMode) || !selectedExcelSchool?.id}
             >
               {busyMode === "excel_template" ? <Loader small /> : <FileDown size={16} />}
-              {busyMode === "excel_template" ? "Preparing Template..." : "Download Blank Template (.xlsx)"}
+              {busyMode === "excel_template" ? "Preparing Excel..." : "Download Blank Excel (.xlsx)"}
             </button>
             <button
               type="button"
@@ -1293,7 +1361,25 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
               disabled={Boolean(busyMode) || !selectedExcelSchool?.id}
             >
               {busyMode === "excel_export" ? <Loader small /> : <Download size={16} />}
-              {busyMode === "excel_export" ? "Exporting Data..." : "Download Existing Data in Template (.xlsx)"}
+              {busyMode === "excel_export" ? "Exporting Excel..." : "Export Existing Excel (.xlsx)"}
+            </button>
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => handleDownloadSqlTemplate("blank")}
+              disabled={Boolean(busyMode) || !selectedExcelSchool?.id}
+            >
+              {busyMode === "sql_template" ? <Loader small /> : <Database size={16} />}
+              {busyMode === "sql_template" ? "Preparing Sample SQL..." : "Download Sample SQL (.sql)"}
+            </button>
+            <button
+              type="button"
+              className="action-button secondary-button"
+              onClick={() => handleDownloadSqlTemplate("existing")}
+              disabled={Boolean(busyMode) || !selectedExcelSchool?.id}
+            >
+              {busyMode === "sql_export" ? <Loader small /> : <Download size={16} />}
+              {busyMode === "sql_export" ? "Exporting SQL..." : "Export Existing Data (.sql)"}
             </button>
             <label
               className="primary"
@@ -1309,10 +1395,10 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
               }}
             >
               {busyMode === "excel_inspect" ? <Loader small /> : <Upload size={16} />}
-              {busyMode === "excel_inspect" ? "Reading Excel File..." : "Upload Filled Excel (.xlsx / .xls)"}
+              {busyMode === "excel_inspect" ? "Reading Migration File..." : "Upload Excel (.xlsx) or SQL (.sql)"}
               <input
                 type="file"
-                accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                accept=".xlsx,.xls,.sql,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,application/sql,text/sql,text/plain"
                 onChange={handleSelectExcelMigrationFile}
                 disabled={Boolean(busyMode) || !selectedExcelSchool?.id}
                 hidden
@@ -1344,7 +1430,7 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
               <div>
                 <strong>{excelMigPreview.filename}</strong>{" "}
                 <small>
-                  ({excelMigPreview.totalValidRows} valid rows ready for{" "}
+                  ({excelMigPreview.sourceFormat === "sql" ? "SQL (.sql)" : "Excel (.xlsx)"} • {excelMigPreview.totalValidRows} valid rows ready for{" "}
                   <strong>{selectedExcelSchool?.name || excelMigSchoolId}</strong> — Academic Year{" "}
                   <strong>{excelMigYear}</strong>
                   {excelMigPreview.totalSkippedRows > 0 ? ` • ${excelMigPreview.totalSkippedRows} empty/incomplete row(s) skipped` : ""})
@@ -1494,9 +1580,11 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
                       </div>
                     ) : (
                       <small style={{ color: "#475569" }}>
-                        {analysis.clearedCount > 0 && analysis.alreadyPromotedCount >= analysis.clearedCount
-                          ? `All fee-cleared students in this sheet are already registered in ${analysis.nextYear}.`
-                          : "No unpromoted students have completed 100% of their required fees yet. Students with remaining debt cannot be promoted."}
+                        {analysis.canPromoteNextYear === false
+                          ? `Academic year ${analysis.targetYear} is already one year ahead of ${currentYear} (maximum supported year). Further promotions will unlock once ${analysis.targetYear} begins.`
+                          : analysis.clearedCount > 0 && analysis.alreadyPromotedCount >= analysis.clearedCount
+                            ? `All fee-cleared students in this import are already registered in ${analysis.nextYear}.`
+                            : "No unpromoted students have completed 100% of their required fees yet. Students with remaining debt cannot be promoted."}
                       </small>
                     )}
 
@@ -1602,7 +1690,10 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
           {excelMigError && <p className="error" style={{ margin: 0 }}>{excelMigError}</p>}
           {excelMigMessage && <p className="success" style={{ margin: 0 }}>{excelMigMessage}</p>}
         </div>
+        )}
 
+        {showDatabaseSection && (
+        <>
         <div className="backup-restore-card">
           <div className="restore-header-row">
             <div>
@@ -1946,6 +2037,8 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
           </div>
         )}
 
+        <GitUpdateCard profile={profile} />
+
         <div className="neon-tools-row">
           {isSqlLive && (
             <button
@@ -2038,6 +2131,14 @@ export function SuperAdminBackupPanel({ schools, schoolId = "", currentSchool = 
         )}
         {backupError && <p className="error">{backupError}</p>}
         {backupMessage && <p className="success">{backupMessage}</p>}
+        </>
+        )}
+        {!showDatabaseSection && (backupError || backupMessage) && (
+          <>
+            {backupError && <p className="error">{backupError}</p>}
+            {backupMessage && <p className="success">{backupMessage}</p>}
+          </>
+        )}
       </div>
     </Panel>
   );
@@ -2052,20 +2153,37 @@ export function Admin({
   isSuper,
   activeYear = currentAcademicYear(),
   availableYears = [],
-  adminTab = "overview",
-  onNavigateTab,
+  adminTab = "users",
 }) {
+  const normalizedTab = adminTab === "overview" ? "users" : adminTab;
+  const allowedTabs = useMemo(
+    () =>
+      isSuper
+        ? ["users", "approvals", "register", "tokens", "schools", "logs", "whatsapp", "migration", "backup", "database"]
+        : ["users", "approvals", "register", "tokens", "schools", "logs"],
+    [isSuper],
+  );
+  const activeTab = allowedTabs.includes(normalizedTab) ? normalizedTab : "users";
+
   const effectiveSchoolId = isSuper ? (schoolId || "") : (profile.schoolId || "");
   const [showAllSchoolsData, setShowAllSchoolsData] = useState(false);
+  const [userSearch, setUserSearch] = useState("");
   const scopeToSchool = Boolean(effectiveSchoolId) && (!isSuper || !showAllSchoolsData);
-  const userFilters = isSuper && !scopeToSchool ? [] : isSuper ? [] : [["schoolId", "==", profile.schoolId || "__none__"]];
+
+  const needsUsers = activeTab === "users" || activeTab === "approvals" || activeTab === "register";
+  const needsLogs = activeTab === "logs";
+  const needsWhatsapp = activeTab === "tokens" || activeTab === "register" || activeTab === "whatsapp";
+
+  const userFilters = isSuper ? [] : [["schoolId", "==", profile.schoolId || "__none__"]];
   const logFilters = scopeToSchool
     ? [["schoolId", "==", effectiveSchoolId]]
     : isSuper
       ? []
       : [["schoolId", "==", profile.schoolId || "__none__"]];
-  const { items: users, loading: usersLoading, error: usersError } = useCollection("users", userFilters, "email");
-  const { items: activityLogs, loading: logsLoading, error: activityLogsError } = useCollection("activityLogs", logFilters, "createdAt");
+
+  const { items: users, loading: usersLoading, error: usersError } = useCollection("users", userFilters, "email", needsUsers);
+  const { items: activityLogs, loading: logsLoading, error: activityLogsError } = useCollection("activityLogs", logFilters, "createdAt", needsLogs);
+
   const [whatsappSettings, setWhatsappSettings] = useState({
     enabled: true,
     countryCode: "255",
@@ -2096,6 +2214,15 @@ export function Admin({
       }),
     [users, isSuper, scopeToSchool, effectiveSchoolId],
   );
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    if (!q) return visibleUsers;
+    return visibleUsers.filter((item) => {
+      const sName = schoolById.get(item.schoolId)?.name || "";
+      return [item.name, item.email, item.username, item.role, item.status, sName]
+        .some((v) => String(v || "").toLowerCase().includes(q));
+    });
+  }, [visibleUsers, userSearch, schoolById]);
   const pendingOnboardingUsers = useMemo(
     () => visibleUsers.filter((item) => item.status !== "approved"),
     [visibleUsers],
@@ -2106,6 +2233,7 @@ export function Admin({
   );
 
   useEffect(() => {
+    if (!needsWhatsapp) return undefined;
     const whatsappRef = doc(db, "systemSettings", "whatsapp");
     return onSnapshot(
       whatsappRef,
@@ -2120,78 +2248,90 @@ export function Admin({
       },
       (err) => setWhatsappSnapshotError(err.message),
     );
-  }, []);
+  }, [needsWhatsapp]);
 
-  const adminTabs = useMemo(
-    () => [
-      { key: "overview", label: "All Sections" },
-      { key: "register", label: "Register & Invite" },
-      { key: "approvals", label: `Staff Approvals (${pendingOnboardingUsers.length})` },
-      { key: "tokens", label: "Access Tokens" },
-      { key: "schools", label: `Schools (${visibleSchools.length})` },
-      { key: "logs", label: "Activity Logs" },
-      ...(isSuper
-        ? [
-            { key: "backup", label: "Backup & Sync" },
-            { key: "whatsapp", label: "WhatsApp Settings" },
-          ]
-        : []),
-    ],
-    [isSuper, pendingOnboardingUsers.length, visibleSchools.length],
-  );
-
-  const activeTab = adminTabs.some((t) => t.key === adminTab) ? adminTab : "overview";
-  const showAll = activeTab === "overview";
+  const showSchoolScopeToggle =
+    Boolean(effectiveSchoolId) &&
+    isSuper &&
+    ["users", "approvals", "tokens", "schools", "logs"].includes(activeTab);
 
   return (
     <section className="admin-grid">
-      <div className="full-span" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-        <div className="fee-filter-buttons" role="tablist" aria-label="User and school management sections">
-          {adminTabs.map((tab) => (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.key}
-              className={`action-button compact-button ${activeTab === tab.key ? "filter-active-button" : "secondary-button"}`}
-              onClick={() => onNavigateTab?.(tab.key)}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-        {effectiveSchoolId && isSuper && (
-          <label className="checkbox-line" style={{ margin: 0 }}>
-            <input
-              type="checkbox"
-              checked={showAllSchoolsData}
-              onChange={(e) => setShowAllSchoolsData(e.target.checked)}
-            />
-            <span>Show all schools&apos; tokens, users &amp; activity logs (Current: {currentSchool?.name || "Selected school"})</span>
-          </label>
-        )}
-      </div>
-
-      {isSuper && showAll && (
-        <div className="admin-actions full-span" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
-          <div className="row-actions" style={{ flexWrap: "wrap", gap: 10 }}>
-            <button className="primary" onClick={() => setShowRegisterSchool(true)}>
-              <Building2 size={17} /> Register school
-            </button>
-            <button
-              type="button"
-              className="action-button secondary-button"
-              onClick={() => downloadDeploySystemZipFile().catch(() => {})}
-              title="Download standalone system ZIP (school-fees-server.zip)"
-            >
-              <FileDown size={17} /> Download System ZIP (.zip)
-            </button>
-          </div>
+      {(showSchoolScopeToggle || (isSuper && activeTab === "schools")) && (
+        <div className="admin-section-bar full-span">
+          {showSchoolScopeToggle ? (
+            <label className="checkbox-line" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={showAllSchoolsData}
+                onChange={(e) => setShowAllSchoolsData(e.target.checked)}
+              />
+              <span>Show all schools&apos; records (Current: {currentSchool?.name || "Selected school"})</span>
+            </label>
+          ) : <span />}
+          {isSuper && activeTab === "schools" && (
+            <div className="row-actions" style={{ flexWrap: "wrap", gap: 8 }}>
+              <button className="primary" onClick={() => setShowRegisterSchool(true)}>
+                <Building2 size={17} /> Register school
+              </button>
+            </div>
+          )}
         </div>
       )}
 
       {showRegisterSchool && (
         <RegisterSchoolModal profile={profile} onClose={() => setShowRegisterSchool(false)} />
+      )}
+
+      {activeTab === "users" && (
+        <Panel
+          title={`Users & role management (${filteredUsers.length})`}
+          className="full-span"
+          actions={(
+            <div className="admin-inline-search">
+              <Search size={15} />
+              <input
+                type="search"
+                placeholder="Search name, email, role..."
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                aria-label="Search users"
+              />
+            </div>
+          )}
+        >
+          {usersError && <p className="error">{usersError}</p>}
+          {usersLoading && visibleUsers.length === 0 ? (
+            <ListSkeleton rows={5} label="Loading staff accounts..." />
+          ) : filteredUsers.length === 0 ? (
+            <p className="empty-inline">
+              {userSearch.trim() ? "No user matches your search." : "No user accounts found for this selection."}
+            </p>
+          ) : (
+            <div className="user-list">
+              {filteredUsers.map((item) => (
+                <UserApprovalRow key={item.id} user={item} schools={schools} profile={profile} isSuper={isSuper} />
+              ))}
+            </div>
+          )}
+        </Panel>
+      )}
+
+      {activeTab === "approvals" && (
+        <Panel title={`Pending staff approvals (${pendingOnboardingUsers.length})`} className="full-span">
+          {usersError && <p className="error">{usersError}</p>}
+          {usersLoading && visibleUsers.length === 0 ? (
+            <ListSkeleton rows={4} label="Loading pending approvals..." />
+          ) : pendingOnboardingUsers.length === 0 ? (
+            <p className="empty-inline">All staff accounts are approved. Use Access Tokens to invite new staff members.</p>
+          ) : (
+            <div className="user-list">
+              {pendingOnboardingUsers.map((item) => (
+                <UserApprovalRow key={item.id} user={item} schools={schools} profile={profile} isSuper={isSuper} />
+              ))}
+            </div>
+          )}
+        </Panel>
       )}
 
       {activeTab === "register" && (
@@ -2212,10 +2352,7 @@ export function Admin({
           <Panel title="Pending staff registrations & invitations" className="full-span">
             {usersError && <p className="error">{usersError}</p>}
             {usersLoading && pendingOnboardingUsers.length === 0 ? (
-              <div className="loading-state-box">
-                <Loader />
-                <span>Loading pending staff registrations...</span>
-              </div>
+              <ListSkeleton rows={3} label="Loading pending staff registrations..." />
             ) : pendingOnboardingUsers.length === 0 ? (
               <p className="empty-inline">No pending staff registrations right now. Generate an access token above for new staff to join after registering.</p>
             ) : (
@@ -2229,15 +2366,8 @@ export function Admin({
         </>
       )}
 
-      {(showAll || activeTab === "schools") && (
-        <Panel title={scopeToSchool && currentSchool?.name ? `School details (${currentSchool.name})` : "School details"} className="full-span">
-          {isSuper && activeTab === "schools" && (
-            <div className="panel-toolbar" style={{ marginBottom: 12 }}>
-              <button className="primary" onClick={() => setShowRegisterSchool(true)}>
-                <Building2 size={17} /> Register school
-              </button>
-            </div>
-          )}
+      {activeTab === "schools" && (
+        <Panel title={scopeToSchool && currentSchool?.name ? `School details (${currentSchool.name})` : `Registered schools (${visibleSchools.length})`} className="full-span">
           <DataTable
             loading={schoolsLoading}
             loadingText="Loading schools..."
@@ -2265,25 +2395,7 @@ export function Admin({
         />
       )}
 
-      {(showAll || activeTab === "approvals") && (
-        <Panel title="Staff approvals & roles" className="full-span">
-          {usersError && <p className="error">{usersError}</p>}
-          {usersLoading && visibleUsers.length === 0 ? (
-            <div className="loading-state-box">
-              <Loader />
-              <span>Loading staff accounts...</span>
-            </div>
-          ) : (
-            <div className="user-list">
-              {visibleUsers.map((item) => (
-                <UserApprovalRow key={item.id} user={item} schools={schools} profile={profile} isSuper={isSuper} />
-              ))}
-            </div>
-          )}
-        </Panel>
-      )}
-
-      {(showAll || activeTab === "tokens") && (
+      {activeTab === "tokens" && (
         <SchoolAccessTokensPanel
           schools={schools}
           schoolId={scopeToSchool ? effectiveSchoolId : ""}
@@ -2294,7 +2406,7 @@ export function Admin({
         />
       )}
 
-      {isSuper && (showAll || activeTab === "whatsapp") && (
+      {isSuper && activeTab === "whatsapp" && (
         <WhatsappSettingsPanel
           profile={profile}
           settings={whatsappSettings}
@@ -2302,46 +2414,51 @@ export function Admin({
         />
       )}
 
-      {(showAll || activeTab === "logs") && (
-        <Panel title="Activity logs" className="full-span">
-          <div className="panel-toolbar">
-            <button className="primary" onClick={() => setShowActivityLogs(true)}>Open activity logs</button>
-            <span>{logsLoading && activityLogs.length === 0 ? <span className="loading-inline"><Loader small /> Loading logs...</span> : `${activityLogs.length} records`}</span>
-          </div>
-          {activityLogsError && <p className="error">{activityLogsError}</p>}
-          {activeTab === "logs" && (
-            <div style={{ marginTop: 12 }}>
-              <DataTable
-                loading={logsLoading}
-                loadingText="Loading activity logs..."
-                columns={["Time", "User", "Action", "School", "IP", "Device", "Location"]}
-                items={reversedLogs}
-                getSortValue={(item, colIndex) => {
-                  if (colIndex === 0) return item.createdAt?.toMillis?.() || item.clientTime || "";
-                  if (colIndex === 1) return item.actorEmail || item.actorName || item.actorUid || "";
-                  if (colIndex === 2) return item.action || "";
-                  if (colIndex === 3) return schoolById.get(item.schoolId)?.name || item.schoolId || "";
-                  if (colIndex === 4) return item.ipAddress || "";
-                  if (colIndex === 5) return item.device?.platform || item.device?.userAgent || "";
-                  if (colIndex === 6) return item.location ? `${Number(item.location.latitude).toFixed(5)}, ${Number(item.location.longitude).toFixed(5)}` : "";
-                  return "";
-                }}
-                renderRow={(item) => [
-                  item.createdAt?.toDate?.().toLocaleString() || item.clientTime || "-",
-                  item.actorEmail || item.actorName || item.actorUid || "-",
-                  item.action || "-",
-                  schoolById.get(item.schoolId)?.name || item.schoolId || "-",
-                  item.ipAddress || "-",
-                  item.device?.platform || item.device?.userAgent || "-",
-                  item.location ? `${Number(item.location.latitude).toFixed(5)}, ${Number(item.location.longitude).toFixed(5)}` : "-",
-                ]}
-              />
+      {activeTab === "logs" && (
+        <Panel
+          title="Activity logs"
+          className="full-span"
+          actions={(
+            <div className="row-actions">
+              <span className="muted" style={{ fontSize: 13 }}>
+                {logsLoading && activityLogs.length === 0 ? "Loading logs..." : `${activityLogs.length} records`}
+              </span>
+              <button className="action-button secondary-button compact-button" onClick={() => setShowActivityLogs(true)}>
+                Expand modal
+              </button>
             </div>
           )}
+        >
+          {activityLogsError && <p className="error">{activityLogsError}</p>}
+          <DataTable
+            loading={logsLoading}
+            loadingText="Loading activity logs..."
+            columns={["Time", "User", "Action", "School", "IP", "Device", "Location"]}
+            items={reversedLogs}
+            getSortValue={(item, colIndex) => {
+              if (colIndex === 0) return item.createdAt?.toMillis?.() || item.clientTime || "";
+              if (colIndex === 1) return item.actorEmail || item.actorName || item.actorUid || "";
+              if (colIndex === 2) return item.action || "";
+              if (colIndex === 3) return schoolById.get(item.schoolId)?.name || item.schoolId || "";
+              if (colIndex === 4) return item.ipAddress || "";
+              if (colIndex === 5) return item.device?.platform || item.device?.userAgent || "";
+              if (colIndex === 6) return item.location ? `${Number(item.location.latitude).toFixed(5)}, ${Number(item.location.longitude).toFixed(5)}` : "";
+              return "";
+            }}
+            renderRow={(item) => [
+              item.createdAt?.toDate?.().toLocaleString() || item.clientTime || "-",
+              item.actorEmail || item.actorName || item.actorUid || "-",
+              item.action || "-",
+              schoolById.get(item.schoolId)?.name || item.schoolId || "-",
+              item.ipAddress || "-",
+              item.device?.platform || item.device?.userAgent || "-",
+              item.location ? `${Number(item.location.latitude).toFixed(5)}, ${Number(item.location.longitude).toFixed(5)}` : "-",
+            ]}
+          />
         </Panel>
       )}
 
-      {isSuper && (showAll || activeTab === "backup") && (
+      {isSuper && (activeTab === "migration" || activeTab === "backup" || activeTab === "database") && (
         <SuperAdminBackupPanel
           schools={schools}
           schoolId={effectiveSchoolId}
@@ -2351,6 +2468,7 @@ export function Admin({
           profile={profile}
           activeYear={activeYear}
           availableYears={availableYears}
+          section={activeTab}
         />
       )}
 

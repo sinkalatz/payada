@@ -1,7 +1,8 @@
 import dotenv from "dotenv";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import express, { type Request, type Response } from "express";
 import { createBackendApp } from "./app.ts";
 import { getActiveDbProvider } from "./neonDb.ts";
@@ -33,7 +34,8 @@ async function startDevGateway() {
 
   const distDir = path.join(frontendDir, "dist");
   const distIndex = path.join(distDir, "index.html");
-  const isDevLifecycle = process.env.npm_lifecycle_event === "dev";
+  const isDevLifecycle =
+    process.env.npm_lifecycle_event === "dev" || process.env.npm_lifecycle_event === "gateway";
   const useProdDist =
     process.env.NODE_ENV === "production" ||
     process.argv.includes("--prod") ||
@@ -43,8 +45,15 @@ async function startDevGateway() {
       fs.existsSync(distIndex));
 
   if (!useProdDist) {
-    const vitePkg = "vite";
-    const { createServer: createViteServer } = await import(vitePkg);
+    let createViteServer: any;
+    try {
+      const frontendRequire = createRequire(path.join(frontendDir, "package.json"));
+      const viteResolved = frontendRequire.resolve("vite");
+      ({ createServer: createViteServer } = await import(pathToFileURL(viteResolved).href));
+    } catch {
+      const vitePkg = "vite";
+      ({ createServer: createViteServer } = await import(vitePkg));
+    }
     const vite = await createViteServer({
       configFile: path.join(frontendDir, "vite.config.ts"),
       server: { middlewareMode: true },

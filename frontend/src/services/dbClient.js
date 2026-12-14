@@ -231,15 +231,61 @@ function hydrateNeonValue(value) {
   return value;
 }
 
+export function hydrateDbValue(value) {
+  return hydrateNeonValue(value);
+}
+
+export function serializeDbValue(value) {
+  return toNeonPayload(value);
+}
+
 let statusCache = null;
 let statusPromise = null;
 let installInfoCache = null;
+let installStatusPromise = null;
 
 const SESSION_ID_STORAGE_KEY = "sfm_session_id";
-const DB_CACHE_TTL_MS = 12000;
+const DB_CACHE_TTL_MS = 45000;
 const docSnapCache = new Map();
 const querySnapCache = new Map();
 const inflightDbRequests = new Map();
+let activeDbReadCount = 0;
+const activeDbReadListeners = new Set();
+
+function emitActiveDbReads() {
+  for (const listener of activeDbReadListeners) {
+    try {
+      listener(activeDbReadCount);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function beginTrackedDbRead() {
+  activeDbReadCount += 1;
+  emitActiveDbReads();
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    activeDbReadCount = Math.max(0, activeDbReadCount - 1);
+    emitActiveDbReads();
+  };
+}
+
+export function subscribeActiveDbReads(callback) {
+  if (typeof callback !== "function") return () => {};
+  activeDbReadListeners.add(callback);
+  try {
+    callback(activeDbReadCount);
+  } catch {
+    // ignore
+  }
+  return () => {
+    activeDbReadListeners.delete(callback);
+  };
+}
 
 // In-memory custom session hydrated via HttpOnly cookie (/api/auth/session) on page reload.
 let customSession = null;
@@ -938,88 +984,113 @@ export async function discoverSameServerBackend() {
 
 export async function getInstallStatus(forceRefresh = false) {
   if (!forceRefresh && installInfoCache) return installInfoCache;
+  if (!forceRefresh && installStatusPromise) return installStatusPromise;
   const checkedCandidates = [];
-  try {
-    await loadRuntimeBackendConfig(forceRefresh);
-    const explicitConfigBase =
-      runtimeConfigBackendUrl || String(import.meta.env?.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+  const task = (async () => {
+    try {
+      await loadRuntimeBackendConfig(forceRefresh);
+      const explicitConfigBase =
+        runtimeConfigBackendUrl || String(import.meta.env?.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
 
-    let json = null;
-    let resolvedBase = "";
+      let json = null;
+      let resolvedBase = "";
 
-    if (explicitConfigBase) {
-      checkedCandidates.push(explicitConfigBase);
-      json = await fetchInstallStatusFrom(explicitConfigBase, 5000);
-      if (json) {
-        resolvedBase = explicitConfigBase;
-      }
-    }
-
-    const savedBase = getConfiguredBackendUrl();
-    if (!json && savedBase && savedBase !== explicitConfigBase) {
-      checkedCandidates.push(savedBase);
-      json = await fetchInstallStatusFrom(savedBase, 5000);
-      if (json) {
-        resolvedBase = savedBase;
-      }
-    }
-
-    if (!json) {
-      const discovered = await discoverSameServerBackend();
-      checkedCandidates.push(...discovered.checkedCandidates.filter((c) => !checkedCandidates.includes(c)));
-      if (discovered.status) {
-        json = discovered.status;
-        resolvedBase = discovered.baseUrl || "";
-      }
-    }
-
-    if (json) {
-      if (resolvedBase) {
-        if (resolvedBase !== savedBase) {
-          setConfiguredBackendUrl(resolvedBase);
-        }
-      } else if (!explicitConfigBase && typeof window !== "undefined" && window.localStorage) {
-        try {
-          window.localStorage.removeItem(BACKEND_URL_STORAGE_KEY);
-        } catch {
-          // ignore storage errors
+      if (explicitConfigBase) {
+        checkedCandidates.push(explicitConfigBase);
+        json = await fetchInstallStatusFrom(explicitConfigBase, 5000);
+        if (json) {
+          resolvedBase = explicitConfigBase;
         }
       }
 
-      if (json.firebaseConfig && json.firebaseConfig.apiKey && json.firebaseConfig.projectId) {
-        applyCustomFirebaseConfig(json.firebaseConfig);
-      } else if (!json.firebaseConfig) {
-        applyCustomFirebaseConfig(null);
+      const savedBase = getConfiguredBackendUrl();
+      if (!json && savedBase && savedBase !== explicitConfigBase) {
+        checkedCandidates.push(savedBase);
+        json = await fetchInstallStatusFrom(savedBase, 5000);
+        if (json) {
+          resolvedBase = savedBase;
+        }
       }
-      installInfoCache = json;
-      if (!customSession) {
-        notifyUnifiedAuthListeners();
-      }
-      return json;
-    }
 
-    const missingJson = {
-      installed: false,
-      provider: "none",
-      backendMissing: true,
-      checkedCandidates,
-    };
-    installInfoCache = missingJson;
-    return missingJson;
-  } catch {
-    const missingJson = {
-      installed: false,
-      provider: "none",
-      backendMissing: true,
-      checkedCandidates,
-    };
-    installInfoCache = missingJson;
-    return missingJson;
+      if (!json) {
+        const discovered = await discoverSameServerBackend();
+        checkedCandidates.push(...discovered.checkedCandidates.filter((c) => !checkedCandidates.includes(c)));
+        if (discovered.status) {
+          json = discovered.status;
+          resolvedBase = discovered.baseUrl || "";
+        }
+      }
+
+      if (json) {
+        if (resolvedBase) {
+          if (resolvedBase !== savedBase) {
+            setConfiguredBackendUrl(resolvedBase);
+          }
+        } else if (!explicitConfigBase && typeof window !== "undefined" && window.localStorage) {
+          try {
+            window.localStorage.removeItem(BACKEND_URL_STORAGE_KEY);
+          } catch {
+            // ignore storage errors
+          }
+        }
+
+        if (json.firebaseConfig && json.firebaseConfig.apiKey && json.firebaseConfig.projectId) {
+          applyCustomFirebaseConfig(json.firebaseConfig);
+        } else if (!json.firebaseConfig) {
+          applyCustomFirebaseConfig(null);
+        }
+        installInfoCache = json;
+        if (!statusCache && typeof json.provider === "string" && json.schemaReady !== undefined) {
+          statusCache = {
+            provider: json.provider || "none",
+            neonConfigured: json.provider === "neon",
+            sqlConfigured: json.provider !== "firebase" && json.provider !== "none",
+            firebaseConfigured: Boolean(json.firebaseConfig?.apiKey && json.firebaseConfig?.projectId),
+            schemaReady: Boolean(json.schemaReady),
+            installed: Boolean(json.installed),
+            failoverActive: false,
+            sqliteMirrorReady: true,
+            error: json.error || "",
+          };
+        }
+        if (!customSession) {
+          notifyUnifiedAuthListeners();
+        }
+        return json;
+      }
+
+      const missingJson = {
+        installed: false,
+        provider: "none",
+        backendMissing: true,
+        checkedCandidates,
+      };
+      installInfoCache = missingJson;
+      return missingJson;
+    } catch {
+      const missingJson = {
+        installed: false,
+        provider: "none",
+        backendMissing: true,
+        checkedCandidates,
+      };
+      installInfoCache = missingJson;
+      return missingJson;
+    } finally {
+      if (installStatusPromise === task) {
+        installStatusPromise = null;
+      }
+    }
+  })();
+  if (!forceRefresh) {
+    installStatusPromise = task;
   }
+  return task;
 }
 
 export function clearInstallCaches() {
   installInfoCache = null;
+  installStatusPromise = null;
   statusCache = null;
 }
 
@@ -1669,6 +1740,7 @@ async function dedupeCachedRead(cacheMap, key, loader) {
   if (existing) {
     return existing;
   }
+  const endRead = beginTrackedDbRead();
   const reqPromise = Promise.resolve()
     .then(loader)
     .then((snap) => {
@@ -1676,10 +1748,28 @@ async function dedupeCachedRead(cacheMap, key, loader) {
       return snap;
     })
     .finally(() => {
+      endRead();
       inflightDbRequests.delete(key);
     });
   inflightDbRequests.set(key, reqPromise);
   return reqPromise;
+}
+
+function sortQuerySnapshotDocs(snap, queryRef) {
+  if (Array.isArray(queryRef?.sorts) && queryRef.sorts.length > 0) {
+    snap.docs.sort((aDoc, bDoc) => {
+      const aData = aDoc.data() || {};
+      const bData = bDoc.data() || {};
+      for (const s of queryRef.sorts) {
+        const av = s.field === "__name__" || s.field === "id" ? aDoc.id : aData[s.field];
+        const bv = s.field === "__name__" || s.field === "id" ? bDoc.id : bData[s.field];
+        const cmp = compareSortValues(av, bv);
+        if (cmp !== 0) return String(s.direction).toLowerCase() === "desc" ? -cmp : cmp;
+      }
+      return 0;
+    });
+  }
+  return snap;
 }
 
 async function mirrorGetDoc(docRef) {
@@ -1711,21 +1801,86 @@ async function mirrorGetDocs(queryRef) {
       }),
     });
     const snap = makeQuerySnapshot(res.docs || [], queryRef.collectionName);
-    if (Array.isArray(queryRef.sorts) && queryRef.sorts.length > 0) {
-      snap.docs.sort((aDoc, bDoc) => {
-        const aData = aDoc.data() || {};
-        const bData = bDoc.data() || {};
-        for (const s of queryRef.sorts) {
-          const av = s.field === "__name__" || s.field === "id" ? aDoc.id : aData[s.field];
-          const bv = s.field === "__name__" || s.field === "id" ? bDoc.id : bData[s.field];
-          const cmp = compareSortValues(av, bv);
-          if (cmp !== 0) return String(s.direction).toLowerCase() === "desc" ? -cmp : cmp;
-        }
-        return 0;
-      });
-    }
-    return snap;
+    return sortQuerySnapshotDocs(snap, queryRef);
   });
+}
+
+export async function prefetchQueryBatch(queryRefs = []) {
+  if (!Array.isArray(queryRefs) || queryRefs.length === 0) return;
+  const now = Date.now();
+  const pending = [];
+  for (const ref of queryRefs) {
+    if (!ref?.collectionName) continue;
+    const key = makeQueryCacheKey(ref);
+    const cached = querySnapCache.get(key);
+    if (cached && now - cached.at < DB_CACHE_TTL_MS) continue;
+    if (inflightDbRequests.has(key)) continue;
+    pending.push({ ref, key });
+  }
+  if (!pending.length) return;
+
+  if (!(await isSqlMode())) {
+    if (!firebaseFailoverActive) {
+      await Promise.allSettled(pending.map(({ ref }) => getDocs(ref)));
+      return;
+    }
+  }
+
+  const batchChunks = [];
+  for (let i = 0; i < pending.length; i += 16) {
+    batchChunks.push(pending.slice(i, i + 16));
+  }
+
+  for (const chunk of batchChunks) {
+    const endRead = beginTrackedDbRead();
+    const batchPromise = apiFetch("/api/db/query-batch", {
+      method: "POST",
+      headers: { "X-Db-Failover": "1" },
+      body: JSON.stringify({
+        queries: chunk.map(({ ref, key }) => ({
+          key,
+          collection: ref.collectionName,
+          filters: (ref.filters || []).map((f) => ({
+            field: f.field,
+            op: f.op,
+            value: toNeonPayload(f.value),
+          })),
+        })),
+      }),
+    })
+      .then((res) => {
+        const results = res?.results || {};
+        const resolvedAt = Date.now();
+        for (const { ref, key } of chunk) {
+          const entry = results[key];
+          if (entry && Array.isArray(entry.docs)) {
+            const snap = sortQuerySnapshotDocs(makeQuerySnapshot(entry.docs, ref.collectionName), ref);
+            querySnapCache.set(key, { snap, at: resolvedAt });
+          }
+        }
+        return results;
+      })
+      .catch(() => null)
+      .finally(() => {
+        endRead();
+        for (const { key } of chunk) {
+          if (inflightDbRequests.get(key)) inflightDbRequests.delete(key);
+        }
+      });
+
+    for (const { ref, key } of chunk) {
+      inflightDbRequests.set(
+        key,
+        batchPromise.then((results) => {
+          const cached = querySnapCache.get(key);
+          if (cached) return cached.snap;
+          const entry = results?.[key];
+          return sortQuerySnapshotDocs(makeQuerySnapshot(entry?.docs || [], ref.collectionName), ref);
+        }),
+      );
+    }
+    await batchPromise;
+  }
 }
 
 export async function fetchSchoolSummary() {
@@ -3030,3 +3185,20 @@ export async function syncExistingFirebaseUserToNeon(uid) {
     return false;
   }
 }
+
+export async function fetchGitUpdateStatus({ fetchRemote = true } = {}) {
+  return apiFetch(
+    `/api/admin/git-update/status?fetch=${fetchRemote ? "1" : "0"}`,
+    { method: "GET" },
+    35000,
+  );
+}
+
+export async function pullGitSystemUpdates() {
+  return apiFetch(
+    "/api/admin/git-update/pull",
+    { method: "POST", body: JSON.stringify({}) },
+    240000,
+  );
+}
+

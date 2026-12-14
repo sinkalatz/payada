@@ -1092,6 +1092,7 @@ textarea {
 }
 
 .content {
+  position: relative;
   min-width: 0;
   min-height: 100vh;
   overflow-x: clip;
@@ -5032,6 +5033,115 @@ tbody tr:last-child td {
   line-height: 1.35;
 }
 
+.db-choice-card-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.db-role-pill {
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.db-role-pill.is-default {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.db-role-pill.is-backup {
+  background: var(--info-soft);
+  border-color: var(--info-border);
+  color: var(--info);
+}
+
+.db-role-pill.is-pending {
+  background: var(--danger-soft, #fef2f2);
+  border-color: var(--danger-border, #f5c2c7);
+  color: var(--danger, #b91c1c);
+}
+
+.install-default-picker {
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-soft);
+  display: grid;
+  gap: 10px;
+}
+
+.install-default-picker.needs-choice {
+  border-color: var(--danger-border, #f5c2c7);
+  background: var(--danger-soft, #fef2f2);
+}
+
+.install-default-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.install-default-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.install-default-option.selected {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+}
+
+.install-default-option input[type="radio"] {
+  width: auto;
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+.install-db-section {
+  padding: 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  display: grid;
+  gap: 12px;
+}
+
+.install-db-section.is-default {
+  border-color: var(--primary);
+  background: var(--surface);
+}
+
+.install-db-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
 .install-two-col {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -5940,5 +6050,317 @@ tbody tr:last-child td {
   font-size: 12px;
   color: var(--muted-strong);
   font-weight: 500;
+}
+
+/* Branded Splash Card */
+.splash-card {
+  display: grid;
+  gap: 16px;
+  width: min(360px, calc(100vw - 32px));
+  padding: 24px 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+  text-align: left;
+}
+
+.splash-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.splash-brand-copy {
+  display: grid;
+  gap: 2px;
+}
+
+.splash-brand-copy strong {
+  color: var(--text);
+  font-size: 15.5px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.splash-brand-copy span {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.splash-progress-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--surface-tint);
+}
+
+.splash-progress-bar {
+  position: absolute;
+  inset: 0 auto 0 -45%;
+  width: 45%;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--primary) 0%, var(--primary-hover) 100%);
+  animation: sfmProgressSlide 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Subtle top background-refresh progress bar */
+.top-revalidating-track {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 60;
+  height: 3px;
+  overflow: hidden;
+  background: rgba(15, 118, 110, 0.12);
+  pointer-events: none;
+}
+
+.top-revalidating-bar {
+  position: absolute;
+  inset: 0 auto 0 -35%;
+  width: 35%;
+  background: linear-gradient(90deg, transparent 0%, var(--primary) 50%, var(--primary-hover) 100%);
+  animation: sfmProgressSlide 1.15s ease-in-out infinite;
+}
+
+@keyframes sfmProgressSlide {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(340%);
+  }
+}
+
+/* Professional Skeleton Loading Placeholders */
+.sk-box {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: #e9eef5;
+}
+
+.sk-box::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.72) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  animation: sfmShimmer 1.35s ease-in-out infinite;
+}
+
+@keyframes sfmShimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sk-box::after,
+  .splash-progress-bar,
+  .top-revalidating-bar {
+    animation: none;
+  }
+}
+
+.sk-stat-card {
+  display: grid;
+  gap: 10px;
+  padding: 18px;
+}
+
+.sk-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+}
+
+.sk-line {
+  height: 12px;
+}
+
+.sk-line-md {
+  height: 16px;
+}
+
+.sk-line-lg {
+  height: 24px;
+}
+
+.sk-w-10 { width: 10%; }
+.sk-w-20 { width: 20%; }
+.sk-w-25 { width: 25%; }
+.sk-w-30 { width: 30%; }
+.sk-w-35 { width: 35%; }
+.sk-w-45 { width: 45%; }
+.sk-w-55 { width: 55%; }
+.sk-w-65 { width: 65%; }
+.sk-w-75 { width: 75%; }
+.sk-w-90 { width: 90%; }
+
+.sk-page {
+  display: grid;
+  gap: 18px;
+}
+
+.sk-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.sk-table-skeleton {
+  display: grid;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.sk-table-line-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sk-table-line-row:last-child {
+  border-bottom: 0;
+}
+
+.sk-table-tr td {
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
+
+.sk-cell {
+  height: 13px;
+}
+
+.sk-cell-sn {
+  width: 26px;
+}
+
+.sk-list {
+  display: grid;
+  gap: 10px;
+}
+
+.sk-list-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-soft);
+}
+
+.sk-list-main {
+  flex: 1 1 220px;
+  display: grid;
+  gap: 8px;
+}
+
+.sk-list-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sk-input {
+  width: 132px;
+  height: 36px;
+}
+
+.sk-btn {
+  width: 96px;
+  height: 36px;
+}
+
+/* Collapsible Sidebar Dropdowns */
+.nav-dropdown {
+  display: grid;
+  gap: 3px;
+}
+
+.nav-dropdown-trigger {
+  justify-content: flex-start;
+  width: 100%;
+  white-space: nowrap;
+}
+
+.nav-dropdown-trigger > span {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-dropdown-trigger.has-active:not(.active) {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.nav-dropdown-chevron {
+  margin-left: auto;
+  color: #94a3b8;
+  transition: transform 0.16s ease;
+}
+
+.nav-dropdown.is-open .nav-dropdown-chevron {
+  transform: rotate(180deg);
+  color: #5eead4;
+}
+
+.nav-dropdown-menu {
+  display: grid;
+  gap: 2px;
+  margin-left: 14px;
+  padding-left: 10px;
+  border-left: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.sidebar nav button.nav-subitem {
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.sidebar nav button.nav-subitem > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Admin Section Header & Inline Search */
+.admin-section-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+}
+
+.admin-inline-search {
+  min-width: 240px;
+  max-width: 340px;
 }
 

@@ -1,7 +1,7 @@
 import React, { useMemo } from "react";
 import { BadgeDollarSign, Banknote, Building2, ShieldCheck, Sparkles, UsersRound } from "lucide-react";
 import { collection } from "../services/dbClient";
-import { Loader, Stat, Panel } from "../components/UiPrimitives";
+import { Loader, Stat, Panel, ListSkeleton } from "../components/UiPrimitives";
 import {
   money,
   compareValues,
@@ -180,20 +180,29 @@ export function Overview({ schoolId, year, currentSchool = null }) {
       </div>
 
       <section className="grid stats-grid">
-        <Stat title="Expected fees" value={money.format(expected)} icon={BadgeDollarSign} hint={`${feeTypes.length} configured fees across ${classes.length} classes`} variant="amount" />
-        <Stat title="Total collected" value={money.format(totalCollected)} icon={Banknote} hint={`${activePayments.length} recorded receipts`} variant="amount" />
-        <Stat title="Outstanding balance" value={money.format(outstanding)} icon={ShieldCheck} hint={`${collectionRate.toFixed(1)}% collection rate`} variant="amount" />
-        <Stat title="Active students" value={activeStudents.length} icon={UsersRound} hint={`${students.length - activeStudents.length} inactive`} />
-        <Stat title="Classes & fees" value={`${classes.length} / ${feeTypes.length}`} icon={Building2} hint={`Academic year ${year}`} />
+        {loading && activeStudents.length === 0 && classes.length === 0 ? (
+          Array.from({ length: 5 }).map((_, idx) => (
+            <article key={idx} className={`stat sk-stat-card ${idx < 3 ? "stat-amount" : ""}`} aria-hidden="true">
+              <div className="sk-box sk-icon" />
+              <div className="sk-box sk-line sk-w-45" />
+              <div className="sk-box sk-line sk-line-lg sk-w-65" />
+            </article>
+          ))
+        ) : (
+          <>
+            <Stat title="Expected fees" value={money.format(expected)} icon={BadgeDollarSign} hint={`${feeTypes.length} configured fees across ${classes.length} classes`} variant="amount" />
+            <Stat title="Total collected" value={money.format(totalCollected)} icon={Banknote} hint={`${activePayments.length} recorded receipts`} variant="amount" />
+            <Stat title="Outstanding balance" value={money.format(outstanding)} icon={ShieldCheck} hint={`${collectionRate.toFixed(1)}% collection rate`} variant="amount" />
+            <Stat title="Active students" value={activeStudents.length} icon={UsersRound} hint={`${students.length - activeStudents.length} inactive`} />
+            <Stat title="Classes & fees" value={`${classes.length} / ${feeTypes.length}`} icon={Building2} hint={`Academic year ${year}`} />
+          </>
+        )}
       </section>
 
       <section className="overview-grid">
         <Panel title="Collection by class">
           {loading && classSummaries.length === 0 ? (
-            <div className="loading-state-box">
-              <Loader />
-              <span>Loading class summary...</span>
-            </div>
+            <ListSkeleton rows={4} label="Loading class summary..." />
           ) : classSummaries.length === 0 ? <p className="empty-inline">No class data yet.</p> : (
             <div className="class-progress-list">
               {classSummaries.map((item) => (
@@ -212,10 +221,7 @@ export function Overview({ schoolId, year, currentSchool = null }) {
         <div className="overview-side-stack">
           <Panel title="Fee name collection">
             {loading && feeNameSummaries.length === 0 ? (
-              <div className="loading-state-box">
-                <Loader />
-                <span>Loading fee collections...</span>
-              </div>
+              <ListSkeleton rows={3} label="Loading fee collections..." />
             ) : feeNameSummaries.length === 0 ? <p className="empty-inline">No fee name collection data yet.</p> : (
               <div className="class-progress-list overview-overflow-card">
                 {feeNameSummaries.map((item) => (
@@ -233,10 +239,7 @@ export function Overview({ schoolId, year, currentSchool = null }) {
           </Panel>
           <Panel title="Recent payments">
             {loading && recentPayments.length === 0 ? (
-              <div className="loading-state-box">
-                <Loader />
-                <span>Loading recent payments...</span>
-              </div>
+              <ListSkeleton rows={4} label="Loading recent payments..." />
             ) : recentPayments.length === 0 ? <p className="empty-inline">No payments recorded yet.</p> : (
               <div className="recent-payment-list overview-overflow-card">
                 {recentPayments.map((payment) => (

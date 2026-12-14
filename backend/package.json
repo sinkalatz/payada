@@ -10,6 +10,8 @@
   },
   "scripts": {
     "dev": "tsx watch server.ts",
+    "gateway": "tsx dev-gateway.ts",
+    "gateway:prod": "tsx dev-gateway.ts --prod",
     "start": "tsx server.ts",
     "lint": "tsc --noEmit",
     "package:deploy": "tsx package-deploy.ts"
