@@ -23,7 +23,7 @@ import {
 import { auth, isFirebaseReady } from "../services/firebase";
 import BrandMark from "../components/BrandMark";
 import { GoogleGsiButton } from "../components/InstallWizard";
-import { Loader } from "../components/UiPrimitives";
+import { Loader, LoadingOverlay } from "../components/UiPrimitives";
 import {
   TOKEN_WINDOW_MS,
   BOOTSTRAP_SETTINGS_ID,
@@ -156,6 +156,7 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
       return;
     }
     setBusy(true);
+    let succeeded = false;
     try {
       if (isSqlProvider) {
         if (mode === "signup") {
@@ -165,15 +166,18 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
             email,
             password: form.password,
           });
+          succeeded = true;
         } else {
           try {
             await loginWithSqlPassword({ email, password: form.password });
+            succeeded = true;
           } catch (sqlErr) {
             if (sqlErr?.status === 401 && hasFirebaseAuth) {
               try {
                 const fbCred = await signInWithEmailAndPassword(auth, email, form.password);
                 const fbIdToken = await fbCred.user.getIdToken();
                 await loginWithFirebaseIdToken({ idToken: fbIdToken, password: form.password });
+                succeeded = true;
                 return;
               } catch {
                 // Keep unified non-enumerating error below
@@ -205,9 +209,11 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
           createdAt: serverTimestamp(),
           lastLoginAt: serverTimestamp(),
         });
+        succeeded = true;
       } else {
         if (!auth) throw new Error("Firebase is not configured.");
         await signInWithEmailAndPassword(auth, email, form.password);
+        succeeded = true;
       }
     } catch (err) {
       console.error("Email sign-in failed", err);
@@ -216,19 +222,24 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
       }
       setError(formatAuthError(err));
     } finally {
-      setBusy(false);
+      if (!succeeded) {
+        setBusy(false);
+      }
     }
   }
 
   async function handleGoogleCredential(credential) {
     setError("");
     setBusy(true);
+    let succeeded = false;
     try {
       if (isSqlProvider) {
         await loginWithGoogleCredential(credential);
+        succeeded = true;
       } else {
         if (!auth) throw new Error("Firebase is not configured.");
         await signInWithCredential(auth, GoogleAuthProvider.credential(credential));
+        succeeded = true;
       }
     } catch (err) {
       console.error("Google OAuth sign-in failed", err);
@@ -237,13 +248,16 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
       }
       setError(formatAuthError(err));
     } finally {
-      setBusy(false);
+      if (!succeeded) {
+        setBusy(false);
+      }
     }
   }
 
   async function googleSignin() {
     setError("");
     setBusy(true);
+    let succeeded = false;
     try {
       if (!auth) throw new Error("Firebase is not configured.");
       const provider = new GoogleAuthProvider();
@@ -258,11 +272,14 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
         const fbIdToken = await cred.user.getIdToken();
         await loginWithFirebaseIdToken({ idToken: fbIdToken });
       }
+      succeeded = true;
     } catch (err) {
       console.error("Google sign-in failed", err);
       setError(formatAuthError(err));
     } finally {
-      setBusy(false);
+      if (!succeeded) {
+        setBusy(false);
+      }
     }
   }
 
@@ -286,7 +303,18 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
         </div>
       </section>
 
-      <section className="auth-panel">
+      <section className="auth-panel" style={{ position: "relative" }}>
+        <LoadingOverlay
+          active={busy || apiBusy}
+          label={
+            apiBusy
+              ? "Connecting to Backend API..."
+              : mode === "signup"
+                ? "Creating your account..."
+                : "Signing in & opening workspace..."
+          }
+          sublabel="Please wait while we verify your session"
+        />
         <div className="tabs">
           <button
             type="button"
@@ -603,7 +631,12 @@ export function TokenGate({ user, profile }) {
 
   return (
     <main className="pending">
-      <div className="pending-card">
+      <div className="pending-card" style={{ position: "relative" }}>
+        <LoadingOverlay
+          active={busy}
+          label="Verifying access token..."
+          sublabel="Confirming your school access"
+        />
         <div className="pending-icon"><KeyRound size={32} /></div>
         <h1>Enter access token</h1>
         <p>Your administrator must give you a school token before you can continue.</p>

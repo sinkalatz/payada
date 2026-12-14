@@ -512,7 +512,7 @@ export function SetupRoutesModal({ schoolId, year, profile, currentSchool, stude
                   <div className="row-actions">
                     {isEditing ? (
                       <>
-                        <button type="button" className="primary action-button compact-button" onClick={saveRouteEdit} disabled={saving}>Save</button>
+                        <button type="button" className="primary action-button compact-button" onClick={saveRouteEdit} disabled={saving}>{saving ? <Loader small /> : null} Save</button>
                         <button type="button" className="action-button secondary-button compact-button" onClick={() => {
                           setEditingRoute(null);
                           setEditError("");
@@ -520,7 +520,7 @@ export function SetupRoutesModal({ schoolId, year, profile, currentSchool, stude
                       </>
                     ) : confirmDeleteId === item.id ? (
                       <>
-                        <button type="button" className="action-button danger-button compact-button" onClick={() => confirmDeleteRoute(item)} disabled={saving}>Confirm</button>
+                        <button type="button" className="action-button danger-button compact-button" onClick={() => confirmDeleteRoute(item)} disabled={saving}>{saving ? <Loader small /> : null} Confirm</button>
                         <button type="button" className="action-button secondary-button compact-button" onClick={() => setConfirmDeleteId("")}>No</button>
                       </>
                     ) : (
@@ -1042,7 +1042,7 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
                   <div className="row-actions">
                     {isEditing ? (
                       <>
-                        <button type="button" className="primary action-button compact-button" onClick={saveFeeNameEdit} disabled={saving}>Save</button>
+                        <button type="button" className="primary action-button compact-button" onClick={saveFeeNameEdit} disabled={saving}>{saving ? <Loader small /> : null} Save</button>
                         <button type="button" className="action-button secondary-button compact-button" onClick={() => {
                           setEditingFeeName(null);
                           setError("");
@@ -1050,7 +1050,7 @@ export function SetupFeesModal({ schoolId, year, profile, feeNames, feeTypes, ba
                       </>
                     ) : confirmDelete?.id === item.id ? (
                       <>
-                        <button type="button" className="action-button danger-button compact-button" onClick={confirmDeleteFeeName} disabled={saving}>Confirm</button>
+                        <button type="button" className="action-button danger-button compact-button" onClick={confirmDeleteFeeName} disabled={saving}>{saving ? <Loader small /> : null} Confirm</button>
                         <button type="button" className="action-button secondary-button compact-button" onClick={() => setConfirmDelete(null)}>No</button>
                       </>
                     ) : (
@@ -1356,7 +1356,7 @@ export function SetupClassModal({
                   <div className="row-actions">
                     {isEditing ? (
                       <>
-                        <button type="button" className="primary action-button compact-button" onClick={saveClassEdit} disabled={saving}>Save</button>
+                        <button type="button" className="primary action-button compact-button" onClick={saveClassEdit} disabled={saving}>{saving ? <Loader small /> : null} Save</button>
                         <button type="button" className="action-button secondary-button compact-button" onClick={() => {
                           setEditingClass(null);
                           setClassEditError("");
@@ -1364,7 +1364,7 @@ export function SetupClassModal({
                       </>
                     ) : confirmDeleteId === item.id ? (
                       <>
-                        <button type="button" className="action-button danger-button compact-button" onClick={() => confirmDeleteClass(item)} disabled={saving}>Confirm</button>
+                        <button type="button" className="action-button danger-button compact-button" onClick={() => confirmDeleteClass(item)} disabled={saving}>{saving ? <Loader small /> : null} Confirm</button>
                         <button type="button" className="action-button secondary-button compact-button" onClick={() => setConfirmDeleteId("")}>No</button>
                       </>
                     ) : (
@@ -1548,7 +1548,7 @@ export function SetupBankModal({
               <div>
                 {bankAccountEditError && <p className="error">{bankAccountEditError}</p>}
                 <div className="row-actions">
-                  <button className="primary action-button compact-button" onClick={saveBankAccountEdit} disabled={Boolean(bankAccountEditError) || saving}>Save</button>
+                  <button className="primary action-button compact-button" onClick={saveBankAccountEdit} disabled={Boolean(bankAccountEditError) || saving}>{saving ? <Loader small /> : null} Save</button>
                   <button className="action-button secondary-button compact-button" onClick={() => setEditingBankAccount(null)}>Cancel</button>
                 </div>
               </div>

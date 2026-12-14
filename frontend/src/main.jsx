@@ -45,6 +45,7 @@ import {
   getInstallStatus,
   serverTimestamp,
   subscribeActiveDbReads,
+  subscribeActiveDbWrites,
   updateDoc,
 } from "./services/dbClient";
 import BrandMark from "./components/BrandMark";
@@ -301,7 +302,9 @@ function App() {
     activeModule,
   ]);
 
-  if (loading || installState.loading) return <Splash />;
+  if (loading || installState.loading) {
+    return <Splash label={user ? "Opening workspace..." : "Checking system status..."} />;
+  }
   if (installState.status?.backendMissing) {
     return (
       <BackendConnectGate
@@ -364,7 +367,7 @@ function App() {
   }
   if (!user) {
     return (
-      <Suspense fallback={<Splash />}>
+      <Suspense fallback={<Splash label="Loading sign in..." />}>
         <AuthScreen
           installStatus={installState.status}
           installNotice={installNotice}
@@ -385,21 +388,21 @@ function App() {
   }
   if (profile?.status === "pending_token") {
     return (
-      <Suspense fallback={<Splash />}>
+      <Suspense fallback={<Splash label="Opening token verification..." />}>
         <TokenGate user={user} profile={profile} />
       </Suspense>
     );
   }
   if (profile?.status === "token_verified") {
     return (
-      <Suspense fallback={<Splash />}>
+      <Suspense fallback={<Splash label="Checking account status..." />}>
         <PendingApproval profile={profile} tokenVerified />
       </Suspense>
     );
   }
   if (!profile || profile.status !== "approved") {
     return (
-      <Suspense fallback={<Splash />}>
+      <Suspense fallback={<Splash label="Checking account status..." />}>
         <PendingApproval profile={profile} />
       </Suspense>
     );
@@ -429,7 +432,7 @@ function App() {
   const showModuleChooser = route.section === "modules" || (!route.page && !effectiveModule);
 
   return (
-    <Suspense fallback={<Splash />}>
+    <Suspense fallback={<Splash label="Opening dashboard..." />}>
       {isApprovedSuperAdmin && <SuperAdminSyncAdvisor profile={profile} />}
       {showModuleChooser ? (
         <ModuleChooser user={user} profile={profile} onChoose={chooseModule} />
@@ -464,12 +467,14 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
   const [gitUpdateModalOpen, setGitUpdateModalOpen] = useState(false);
   const [gitUpdateStatus, setGitUpdateStatus] = useState(null);
   const [activeReads, setActiveReads] = useState(0);
+  const [activeWrites, setActiveWrites] = useState(0);
   const [openNavDropdowns, setOpenNavDropdowns] = useState({
     school_users: true,
     data_system: false,
   });
 
   useEffect(() => subscribeActiveDbReads(setActiveReads), []);
+  useEffect(() => subscribeActiveDbWrites(setActiveWrites), []);
 
   const isSuper = profile.role === "super_admin";
   const isApprovedSuper = isSuper && profile.status === "approved";
@@ -503,7 +508,7 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
 
   useEffect(() => {
     if (!isApprovedSuper) return;
-    fetchGitUpdateStatus({ fetchRemote: true })
+    fetchGitUpdateStatus({ fetchRemote: false })
       .then((res) => {
         if (res && typeof res === "object") setGitUpdateStatus(res);
       })
@@ -1301,6 +1306,12 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
           initialStatus={gitUpdateStatus}
           onStatusChange={setGitUpdateStatus}
         />
+      )}
+      {activeWrites > 0 && (
+        <div className="global-action-loader" role="status" aria-live="polite" aria-label="Saving changes">
+          <Loader />
+          <span>Processing &amp; saving...</span>
+        </div>
       )}
     </div>
   );

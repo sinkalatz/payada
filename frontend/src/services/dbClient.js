@@ -251,6 +251,8 @@ const querySnapCache = new Map();
 const inflightDbRequests = new Map();
 let activeDbReadCount = 0;
 const activeDbReadListeners = new Set();
+let activeDbWriteCount = 0;
+const activeDbWriteListeners = new Set();
 
 function emitActiveDbReads() {
   for (const listener of activeDbReadListeners) {
@@ -284,6 +286,41 @@ export function subscribeActiveDbReads(callback) {
   }
   return () => {
     activeDbReadListeners.delete(callback);
+  };
+}
+
+function emitActiveDbWrites() {
+  for (const listener of activeDbWriteListeners) {
+    try {
+      listener(activeDbWriteCount);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function beginTrackedDbWrite() {
+  activeDbWriteCount += 1;
+  emitActiveDbWrites();
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    activeDbWriteCount = Math.max(0, activeDbWriteCount - 1);
+    emitActiveDbWrites();
+  };
+}
+
+export function subscribeActiveDbWrites(callback) {
+  if (typeof callback !== "function") return () => {};
+  activeDbWriteListeners.add(callback);
+  try {
+    callback(activeDbWriteCount);
+  } catch {
+    // ignore
+  }
+  return () => {
+    activeDbWriteListeners.delete(callback);
   };
 }
 
@@ -356,6 +393,27 @@ function notifyUnifiedAuthListeners() {
   }
 }
 
+function seedAuthProfileCache(user, profile) {
+  if (!user?.uid) return;
+  if (profile && typeof profile === "object") {
+    const docId = String(profile.docId || profile.uid || user.uid);
+    docSnapCache.set(`doc:users/${docId}`, {
+      snap: makeDocSnapshot(docId, profile, true, "users"),
+      at: Date.now(),
+    });
+    if (docId !== user.uid) {
+      docSnapCache.set(`doc:users/${user.uid}`, {
+        snap: makeDocSnapshot(docId, profile, true, "users"),
+        at: Date.now(),
+      });
+    }
+  }
+  docSnapCache.set("doc:systemSettings/bootstrap", {
+    snap: makeDocSnapshot("bootstrap", { installed: true }, true, "systemSettings"),
+    at: Date.now(),
+  });
+}
+
 export function setCustomAuthSession(session) {
   clearDbClientCaches();
   const resolvedSid = String(session?.sessionId || session?.sid || getActiveSessionId() || "").trim();
@@ -378,6 +436,9 @@ export function setCustomAuthSession(session) {
         },
       }
     : null;
+  if (customSession?.user) {
+    seedAuthProfileCache(customSession.user, session?.profile);
+  }
   notifyUnifiedAuthListeners();
 }
 
@@ -426,11 +487,7 @@ export async function restoreSessionFromServer({ force = false } = {}) {
         },
       };
       if (json.profile && typeof json.profile === "object") {
-        const docId = String(json.profile.docId || json.profile.uid || json.user.uid);
-        docSnapCache.set(`doc:users/${docId}`, {
-          snap: makeDocSnapshot(docId, json.profile, true, "users"),
-          at: Date.now(),
-        });
+        seedAuthProfileCache(customSession.user, json.profile);
       }
       notifyUnifiedAuthListeners();
       return customSession.user;
@@ -1256,7 +1313,7 @@ export async function completeSystemInstall(payload) {
 export async function loginWithGoogleCredential(credential) {
   const res = await publicApiPost("/api/auth/google-session", { credential });
   if (res.token && res.user) {
-    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user });
+    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user, profile: res.profile });
   }
   return res;
 }
@@ -1264,7 +1321,7 @@ export async function loginWithGoogleCredential(credential) {
 export async function loginWithSqlPassword({ email, password }) {
   const res = await publicApiPost("/api/auth/password-login", { email, password });
   if (res.token && res.user) {
-    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user });
+    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user, profile: res.profile });
   }
   return res;
 }
@@ -1272,7 +1329,7 @@ export async function loginWithSqlPassword({ email, password }) {
 export async function loginWithFirebaseIdToken({ idToken, password = "" }) {
   const res = await publicApiPost("/api/auth/firebase-password-login", { idToken, password });
   if (res.token && res.user) {
-    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user });
+    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user, profile: res.profile });
   }
   return res;
 }
@@ -1280,16 +1337,21 @@ export async function loginWithFirebaseIdToken({ idToken, password = "" }) {
 export async function registerWithSqlPassword({ name, username, email, password }) {
   const res = await publicApiPost("/api/auth/password-register", { name, username, email, password });
   if (res.token && res.user) {
-    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user });
+    setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user, profile: res.profile });
   }
   return res;
 }
 
 export async function changeSqlPassword({ currentPassword, newPassword }) {
-  return apiFetch("/api/auth/change-password", {
-    method: "POST",
-    body: JSON.stringify({ currentPassword, newPassword }),
-  });
+  const endWrite = beginTrackedDbWrite();
+  try {
+    return await apiFetch("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+  } finally {
+    endWrite();
+  }
 }
 
 export async function updateAdminAuthConfig(payload) {
@@ -1943,196 +2005,225 @@ export async function getDocs(queryRef) {
   return mirrorGetDocs(queryRef);
 }
 
+function isSilentBackgroundWrite(collectionName, data) {
+  if (collectionName === "activityLogs") return true;
+  if (collectionName === "users" && data && typeof data === "object") {
+    const keys = Object.keys(data);
+    if (keys.length === 1 && keys[0] === "lastSeenAt") return true;
+  }
+  return false;
+}
+
 export async function addDoc(colRef, data) {
-  if (!(await isSqlMode())) {
-    const newId = makeDocId();
-    const docRef = doc(fbDb, colRef.collectionName, newId);
-    if (!firebaseFailoverActive) {
-      try {
-        mirrorFirebaseOperationsAsync([
-          { op: "upsert", collection: colRef.collectionName, id: newId, data: toNeonPayload(data) },
-        ]);
-        await fbSetDoc(toFbTarget(docRef), toFirebaseValue(data));
-        flushFirebaseMirrorOutbox().catch(() => {});
-        return docRef;
-      } catch (err) {
-        if (!isFirebaseConnectivityError(err)) throw err;
-        firebaseFailoverActive = true;
+  const endWrite = isSilentBackgroundWrite(colRef?.collectionName, data) ? () => {} : beginTrackedDbWrite();
+  try {
+    if (!(await isSqlMode())) {
+      const newId = makeDocId();
+      const docRef = doc(fbDb, colRef.collectionName, newId);
+      if (!firebaseFailoverActive) {
+        try {
+          mirrorFirebaseOperationsAsync([
+            { op: "upsert", collection: colRef.collectionName, id: newId, data: toNeonPayload(data) },
+          ]);
+          await fbSetDoc(toFbTarget(docRef), toFirebaseValue(data));
+          flushFirebaseMirrorOutbox().catch(() => {});
+          return docRef;
+        } catch (err) {
+          if (!isFirebaseConnectivityError(err)) throw err;
+          firebaseFailoverActive = true;
+        }
       }
+      await apiFetch("/api/db/mutate", {
+        method: "POST",
+        headers: { "X-Db-Failover": "1" },
+        body: JSON.stringify({
+          op: "set",
+          collection: colRef.collectionName,
+          id: newId,
+          data: toNeonPayload(data),
+        }),
+      });
+      notifyCollectionSubscribers(colRef.collectionName);
+      return docRef;
     }
-    await apiFetch("/api/db/mutate", {
+    const neonPayload = toNeonPayload(data);
+    const res = await apiFetch("/api/db/mutate", {
       method: "POST",
-      headers: { "X-Db-Failover": "1" },
       body: JSON.stringify({
-        op: "set",
+        op: "create",
         collection: colRef.collectionName,
-        id: newId,
-        data: toNeonPayload(data),
+        data: neonPayload,
       }),
     });
+    const docId = res.id;
+    enqueueBackgroundFirestoreWrites([
+      { op: "set", collectionName: colRef.collectionName, docId, data: res.data || neonPayload },
+    ]);
     notifyCollectionSubscribers(colRef.collectionName);
-    return docRef;
+    return doc(fbDb, colRef.collectionName, docId);
+  } finally {
+    endWrite();
   }
-  const neonPayload = toNeonPayload(data);
-  const res = await apiFetch("/api/db/mutate", {
-    method: "POST",
-    body: JSON.stringify({
-      op: "create",
-      collection: colRef.collectionName,
-      data: neonPayload,
-    }),
-  });
-  const docId = res.id;
-  enqueueBackgroundFirestoreWrites([
-    { op: "set", collectionName: colRef.collectionName, docId, data: res.data || neonPayload },
-  ]);
-  notifyCollectionSubscribers(colRef.collectionName);
-  return doc(fbDb, colRef.collectionName, docId);
 }
 
 export async function setDoc(docRef, data, options = {}) {
-  if (!(await isSqlMode())) {
-    if (!firebaseFailoverActive) {
-      try {
-        mirrorFirebaseOperationsAsync([
-          { op: "upsert", collection: docRef.collectionName, id: docRef.id, data: toNeonPayload(data) },
-        ]);
-        await fbSetDoc(toFbTarget(docRef), toFirebaseValue(data), options);
-        flushFirebaseMirrorOutbox().catch(() => {});
-        return;
-      } catch (err) {
-        if (!isFirebaseConnectivityError(err)) throw err;
-        firebaseFailoverActive = true;
+  const endWrite = isSilentBackgroundWrite(docRef?.collectionName, data) ? () => {} : beginTrackedDbWrite();
+  try {
+    if (!(await isSqlMode())) {
+      if (!firebaseFailoverActive) {
+        try {
+          mirrorFirebaseOperationsAsync([
+            { op: "upsert", collection: docRef.collectionName, id: docRef.id, data: toNeonPayload(data) },
+          ]);
+          await fbSetDoc(toFbTarget(docRef), toFirebaseValue(data), options);
+          flushFirebaseMirrorOutbox().catch(() => {});
+          return;
+        } catch (err) {
+          if (!isFirebaseConnectivityError(err)) throw err;
+          firebaseFailoverActive = true;
+        }
       }
+      await apiFetch("/api/db/mutate", {
+        method: "POST",
+        headers: { "X-Db-Failover": "1" },
+        body: JSON.stringify({
+          op: options?.merge ? "merge" : "set",
+          collection: docRef.collectionName,
+          id: docRef.id,
+          data: toNeonPayload(data),
+        }),
+      });
+      notifyCollectionSubscribers(docRef.collectionName);
+      return;
     }
-    await apiFetch("/api/db/mutate", {
+    const neonPayload = toNeonPayload(data);
+    const res = await apiFetch("/api/db/mutate", {
       method: "POST",
-      headers: { "X-Db-Failover": "1" },
       body: JSON.stringify({
         op: options?.merge ? "merge" : "set",
         collection: docRef.collectionName,
         id: docRef.id,
-        data: toNeonPayload(data),
+        data: neonPayload,
       }),
     });
+    enqueueBackgroundFirestoreWrites([
+      {
+        op: options?.merge ? "merge" : "set",
+        collectionName: docRef.collectionName,
+        docId: docRef.id,
+        data: res.data || neonPayload,
+      },
+    ]);
     notifyCollectionSubscribers(docRef.collectionName);
-    return;
+  } finally {
+    endWrite();
   }
-  const neonPayload = toNeonPayload(data);
-  const res = await apiFetch("/api/db/mutate", {
-    method: "POST",
-    body: JSON.stringify({
-      op: options?.merge ? "merge" : "set",
-      collection: docRef.collectionName,
-      id: docRef.id,
-      data: neonPayload,
-    }),
-  });
-  enqueueBackgroundFirestoreWrites([
-    {
-      op: options?.merge ? "merge" : "set",
-      collectionName: docRef.collectionName,
-      docId: docRef.id,
-      data: res.data || neonPayload,
-    },
-  ]);
-  notifyCollectionSubscribers(docRef.collectionName);
 }
 
 export async function updateDoc(docRef, data) {
-  if (!(await isSqlMode())) {
-    if (!firebaseFailoverActive) {
-      try {
-        await fbUpdateDoc(toFbTarget(docRef), toFirebaseValue(data));
-        fbGetDoc(toFbTarget(docRef))
-          .then((fresh) => {
-            if (fresh.exists()) {
-              mirrorFirebaseOperationsAsync([
-                { op: "upsert", collection: docRef.collectionName, id: docRef.id, data: toNeonPayload(fresh.data()) },
-              ]);
-            }
-          })
-          .catch(() => {});
-        flushFirebaseMirrorOutbox().catch(() => {});
-        return;
-      } catch (err) {
-        if (!isFirebaseConnectivityError(err)) throw err;
-        firebaseFailoverActive = true;
+  const endWrite = isSilentBackgroundWrite(docRef?.collectionName, data) ? () => {} : beginTrackedDbWrite();
+  try {
+    if (!(await isSqlMode())) {
+      if (!firebaseFailoverActive) {
+        try {
+          await fbUpdateDoc(toFbTarget(docRef), toFirebaseValue(data));
+          fbGetDoc(toFbTarget(docRef))
+            .then((fresh) => {
+              if (fresh.exists()) {
+                mirrorFirebaseOperationsAsync([
+                  { op: "upsert", collection: docRef.collectionName, id: docRef.id, data: toNeonPayload(fresh.data()) },
+                ]);
+              }
+            })
+            .catch(() => {});
+          flushFirebaseMirrorOutbox().catch(() => {});
+          return;
+        } catch (err) {
+          if (!isFirebaseConnectivityError(err)) throw err;
+          firebaseFailoverActive = true;
+        }
       }
+      await apiFetch("/api/db/mutate", {
+        method: "POST",
+        headers: { "X-Db-Failover": "1" },
+        body: JSON.stringify({
+          op: "update",
+          collection: docRef.collectionName,
+          id: docRef.id,
+          data: toNeonPayload(data),
+        }),
+      });
+      notifyCollectionSubscribers(docRef.collectionName);
+      return;
     }
-    await apiFetch("/api/db/mutate", {
+    const neonPayload = toNeonPayload(data);
+    const res = await apiFetch("/api/db/mutate", {
       method: "POST",
-      headers: { "X-Db-Failover": "1" },
       body: JSON.stringify({
         op: "update",
         collection: docRef.collectionName,
         id: docRef.id,
-        data: toNeonPayload(data),
+        data: neonPayload,
       }),
     });
+    enqueueBackgroundFirestoreWrites([
+      {
+        op: res.data ? "set" : "merge",
+        collectionName: docRef.collectionName,
+        docId: docRef.id,
+        data: res.data || neonPayload,
+      },
+    ]);
     notifyCollectionSubscribers(docRef.collectionName);
-    return;
+  } finally {
+    endWrite();
   }
-  const neonPayload = toNeonPayload(data);
-  const res = await apiFetch("/api/db/mutate", {
-    method: "POST",
-    body: JSON.stringify({
-      op: "update",
-      collection: docRef.collectionName,
-      id: docRef.id,
-      data: neonPayload,
-    }),
-  });
-  enqueueBackgroundFirestoreWrites([
-    {
-      op: res.data ? "set" : "merge",
-      collectionName: docRef.collectionName,
-      docId: docRef.id,
-      data: res.data || neonPayload,
-    },
-  ]);
-  notifyCollectionSubscribers(docRef.collectionName);
 }
 
 export async function deleteDoc(docRef) {
-  if (!(await isSqlMode())) {
-    if (!firebaseFailoverActive) {
-      try {
-        mirrorFirebaseOperationsAsync([
-          { op: "delete", collection: docRef.collectionName, id: docRef.id },
-        ]);
-        await fbDeleteDoc(toFbTarget(docRef));
-        flushFirebaseMirrorOutbox().catch(() => {});
-        return;
-      } catch (err) {
-        if (!isFirebaseConnectivityError(err)) throw err;
-        firebaseFailoverActive = true;
+  const endWrite = beginTrackedDbWrite();
+  try {
+    if (!(await isSqlMode())) {
+      if (!firebaseFailoverActive) {
+        try {
+          mirrorFirebaseOperationsAsync([
+            { op: "delete", collection: docRef.collectionName, id: docRef.id },
+          ]);
+          await fbDeleteDoc(toFbTarget(docRef));
+          flushFirebaseMirrorOutbox().catch(() => {});
+          return;
+        } catch (err) {
+          if (!isFirebaseConnectivityError(err)) throw err;
+          firebaseFailoverActive = true;
+        }
       }
+      await apiFetch("/api/db/mutate", {
+        method: "POST",
+        headers: { "X-Db-Failover": "1" },
+        body: JSON.stringify({
+          op: "delete",
+          collection: docRef.collectionName,
+          id: docRef.id,
+        }),
+      });
+      notifyCollectionSubscribers(docRef.collectionName);
+      return;
     }
     await apiFetch("/api/db/mutate", {
       method: "POST",
-      headers: { "X-Db-Failover": "1" },
       body: JSON.stringify({
         op: "delete",
         collection: docRef.collectionName,
         id: docRef.id,
       }),
     });
+    enqueueBackgroundFirestoreWrites([
+      { op: "delete", collectionName: docRef.collectionName, docId: docRef.id },
+    ]);
     notifyCollectionSubscribers(docRef.collectionName);
-    return;
+  } finally {
+    endWrite();
   }
-  await apiFetch("/api/db/mutate", {
-    method: "POST",
-    body: JSON.stringify({
-      op: "delete",
-      collection: docRef.collectionName,
-      id: docRef.id,
-    }),
-  });
-  enqueueBackgroundFirestoreWrites([
-    { op: "delete", collectionName: docRef.collectionName, docId: docRef.id },
-  ]);
-  notifyCollectionSubscribers(docRef.collectionName);
 }
 
 export function writeBatch(_dbArg) {
@@ -2169,72 +2260,77 @@ export function writeBatch(_dbArg) {
     },
     async commit() {
       if (!ops.length) return;
-      if (!(await isSqlMode())) {
-        if (!firebaseFailoverActive) {
-          try {
-            const fbBatch = fbWriteBatch(fbDb);
-            for (const item of ops) {
-              const target = toFbTarget(item.docRef);
-              if (item.op === "delete") fbBatch.delete(target);
-              else if (item.op === "update") fbBatch.update(target, toFirebaseValue(item.data));
-              else fbBatch.set(target, toFirebaseValue(item.data), item.options || {});
+      const endWrite = beginTrackedDbWrite();
+      try {
+        if (!(await isSqlMode())) {
+          if (!firebaseFailoverActive) {
+            try {
+              const fbBatch = fbWriteBatch(fbDb);
+              for (const item of ops) {
+                const target = toFbTarget(item.docRef);
+                if (item.op === "delete") fbBatch.delete(target);
+                else if (item.op === "update") fbBatch.update(target, toFirebaseValue(item.data));
+                else fbBatch.set(target, toFirebaseValue(item.data), item.options || {});
+              }
+              mirrorFirebaseOperationsAsync(
+                ops.map((item) => ({
+                  op: item.op === "delete" ? "delete" : "cache",
+                  collection: item.docRef.collectionName,
+                  id: item.docRef.id,
+                  data: item.data ? toNeonPayload(item.data) : undefined,
+                })),
+              );
+              await fbBatch.commit();
+              flushFirebaseMirrorOutbox().catch(() => {});
+              return;
+            } catch (err) {
+              if (!isFirebaseConnectivityError(err)) throw err;
+              firebaseFailoverActive = true;
             }
-            mirrorFirebaseOperationsAsync(
-              ops.map((item) => ({
-                op: item.op === "delete" ? "delete" : "cache",
+          }
+          await apiFetch("/api/db/batch", {
+            method: "POST",
+            headers: { "X-Db-Failover": "1" },
+            body: JSON.stringify({
+              operations: ops.map((item) => ({
+                op: item.op,
                 collection: item.docRef.collectionName,
                 id: item.docRef.id,
                 data: item.data ? toNeonPayload(item.data) : undefined,
               })),
-            );
-            await fbBatch.commit();
-            flushFirebaseMirrorOutbox().catch(() => {});
-            return;
-          } catch (err) {
-            if (!isFirebaseConnectivityError(err)) throw err;
-            firebaseFailoverActive = true;
-          }
+            }),
+          });
+          const touched = new Set(ops.map((item) => item.docRef.collectionName));
+          touched.forEach((colName) => notifyCollectionSubscribers(colName));
+          return;
         }
+
+        const serializedOps = ops.map((item) => ({
+          op: item.op,
+          collection: item.docRef.collectionName,
+          id: item.docRef.id,
+          data: item.data ? toNeonPayload(item.data) : undefined,
+        }));
+
         await apiFetch("/api/db/batch", {
           method: "POST",
-          headers: { "X-Db-Failover": "1" },
-          body: JSON.stringify({
-            operations: ops.map((item) => ({
-              op: item.op,
-              collection: item.docRef.collectionName,
-              id: item.docRef.id,
-              data: item.data ? toNeonPayload(item.data) : undefined,
-            })),
-          }),
+          body: JSON.stringify({ operations: serializedOps }),
         });
+
+        enqueueBackgroundFirestoreWrites(
+          serializedOps.map((item) => ({
+            op: item.op,
+            collectionName: item.collection,
+            docId: item.id,
+            data: item.data,
+          })),
+        );
+
         const touched = new Set(ops.map((item) => item.docRef.collectionName));
         touched.forEach((colName) => notifyCollectionSubscribers(colName));
-        return;
+      } finally {
+        endWrite();
       }
-
-      const serializedOps = ops.map((item) => ({
-        op: item.op,
-        collection: item.docRef.collectionName,
-        id: item.docRef.id,
-        data: item.data ? toNeonPayload(item.data) : undefined,
-      }));
-
-      await apiFetch("/api/db/batch", {
-        method: "POST",
-        body: JSON.stringify({ operations: serializedOps }),
-      });
-
-      enqueueBackgroundFirestoreWrites(
-        serializedOps.map((item) => ({
-          op: item.op,
-          collectionName: item.collection,
-          docId: item.id,
-          data: item.data,
-        })),
-      );
-
-      const touched = new Set(ops.map((item) => item.docRef.collectionName));
-      touched.forEach((colName) => notifyCollectionSubscribers(colName));
     },
   };
 }
@@ -3194,11 +3290,32 @@ export async function fetchGitUpdateStatus({ fetchRemote = true } = {}) {
   );
 }
 
+export async function saveGitUpdateConfig({ repoUrl, branch = "" }) {
+  const endWrite = beginTrackedDbWrite();
+  try {
+    return await apiFetch(
+      "/api/admin/git-update/config",
+      {
+        method: "POST",
+        body: JSON.stringify({ repoUrl, branch }),
+      },
+      60000,
+    );
+  } finally {
+    endWrite();
+  }
+}
+
 export async function pullGitSystemUpdates() {
-  return apiFetch(
-    "/api/admin/git-update/pull",
-    { method: "POST", body: JSON.stringify({}) },
-    240000,
-  );
+  const endWrite = beginTrackedDbWrite();
+  try {
+    return await apiFetch(
+      "/api/admin/git-update/pull",
+      { method: "POST", body: JSON.stringify({}) },
+      240000,
+    );
+  } finally {
+    endWrite();
+  }
 }
 

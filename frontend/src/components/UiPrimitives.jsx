@@ -3,24 +3,44 @@ import { ArrowDown, ArrowUp, ArrowUpDown, CheckCircle2, ShieldCheck, X } from "l
 import BrandMark from "./BrandMark";
 import { compareTableCells, logoutUser } from "../utils/appHelpers";
 
-export function Loader({ small = false, className = "" }) {
-  const classes = [small ? "loader loader-small" : "loader", className].filter(Boolean).join(" ");
+export function Loader({ small = false, large = false, className = "" }) {
+  const classes = [
+    "loader",
+    large ? "loader-lg" : "",
+    small ? "loader-small" : "",
+    className,
+  ]
+    .filter(Boolean)
+    .join(" ");
   return <div className={classes} role="status" aria-label="Loading" />;
+}
+
+export function LoadingOverlay({ active = false, label = "Processing...", sublabel = "" }) {
+  if (!active) return null;
+  return (
+    <div className="action-loading-overlay" role="status" aria-live="polite" aria-busy="true">
+      <div className="loader-stage">
+        <Loader large />
+      </div>
+      <strong>{label}</strong>
+      {sublabel ? <span>{sublabel}</span> : null}
+    </div>
+  );
 }
 
 export function Splash({ label = "Preparing workspace..." }) {
   return (
     <main className="splash" aria-busy="true" aria-live="polite">
-      <div className="splash-card">
-        <div className="splash-brand-row">
+      <div className="splash-card" style={{ textAlign: "center" }}>
+        <div className="splash-brand-row" style={{ justifyContent: "center" }}>
           <BrandMark size={44} />
-          <div className="splash-brand-copy">
+          <div className="splash-brand-copy" style={{ textAlign: "left" }}>
             <strong>School Operations</strong>
             <span>Fees, Receipts &amp; Payroll</span>
           </div>
         </div>
-        <div className="splash-progress-track" aria-hidden="true">
-          <div className="splash-progress-bar" />
+        <div className="loader-stage">
+          <Loader large />
         </div>
         <p className="splash-status-text">{label}</p>
       </div>
@@ -64,6 +84,14 @@ export function ListSkeleton({ rows = 4, label = "Loading items..." }) {
 export function PageLoadingSkeleton({ label = "Loading page..." }) {
   return (
     <div className="sk-page" role="status" aria-label={label}>
+      <section className="panel" style={{ padding: "24px 18px" }}>
+        <div className="loading-state-box" style={{ padding: "12px 8px" }}>
+          <div className="loader-stage loader-stage-sm">
+            <Loader />
+          </div>
+          <span>{label}</span>
+        </div>
+      </section>
       <StatSkeletonGrid count={4} />
       <section className="panel sk-panel" aria-hidden="true">
         <div className="panel-heading">
@@ -71,7 +99,7 @@ export function PageLoadingSkeleton({ label = "Loading page..." }) {
           <div className="sk-box sk-btn" />
         </div>
         <div className="sk-table-skeleton">
-          {Array.from({ length: 6 }).map((_, rIdx) => (
+          {Array.from({ length: 4 }).map((_, rIdx) => (
             <div key={rIdx} className="sk-table-line-row">
               <div className="sk-box sk-line sk-w-10" />
               <div className="sk-box sk-line sk-w-30" />
@@ -241,16 +269,16 @@ export function DataTable({
           </thead>
           <tbody>
             {loading && totalRows === 0 ? (
-              Array.from({ length: 6 }).map((_, rowIdx) => (
-                <tr key={`sk-${rowIdx}`} className="sk-table-tr" aria-hidden="true">
-                  <td><div className="sk-box sk-cell sk-cell-sn" /></td>
-                  {columns.map((col, colIdx) => (
-                    <td key={col}>
-                      <div className={`sk-box sk-cell ${(rowIdx + colIdx) % 3 === 0 ? "sk-w-75" : (rowIdx + colIdx) % 2 === 0 ? "sk-w-55" : "sk-w-90"}`} />
-                    </td>
-                  ))}
-                </tr>
-              ))
+              <tr>
+                <td colSpan={columns.length + 1}>
+                  <div className="loading-state-box">
+                    <div className="loader-stage loader-stage-sm">
+                      <Loader />
+                    </div>
+                    <span>{loadingText}</span>
+                  </div>
+                </td>
+              </tr>
             ) : totalRows === 0 ? (
               <tr><td colSpan={columns.length + 1} className="empty">{emptyText}</td></tr>
             ) : visibleRows.map((row, index) => (

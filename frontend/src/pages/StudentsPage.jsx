@@ -1,7 +1,7 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { CircleDollarSign, Download, Pencil, Plus, Route, Search, Upload, UserCheck, UserX } from "lucide-react";
 import { Timestamp, addDoc, collection, db, doc, serverTimestamp, updateDoc, writeBatch } from "../services/dbClient";
-import { Loader, Modal, Panel, DataTable } from "../components/UiPrimitives";
+import { Loader, LoadingOverlay, Modal, Panel, DataTable } from "../components/UiPrimitives";
 import {
   money,
   todayDate,
@@ -944,23 +944,7 @@ export function PayFeesModal({ student, indexes, onSavePayment, onClose }) {
   return (
     <Modal title={`Pay fees - ${student.fullName}`} onClose={onClose}>
       <form onSubmit={(event) => handleSubmit(event, false)} className="form-grid payment-form" style={{ position: "relative" }}>
-        {saving && (
-          <div style={{
-            position: "absolute",
-            inset: 0,
-            backgroundColor: "rgba(255, 255, 255, 0.88)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 10,
-            borderRadius: "8px",
-          }}>
-            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "12px" }}>
-              <Loader />
-              <span style={{ fontWeight: 600, color: "#475569" }}>Saving payment...</span>
-            </div>
-          </div>
-        )}
+        <LoadingOverlay active={saving} label="Saving payment..." sublabel="Recording receipt and updating balance" />
         <div className="payment-summary-strip full-span">
           <div>
             <span>Total entered</span>
@@ -1032,7 +1016,7 @@ export function PayFeesModal({ student, indexes, onSavePayment, onClose }) {
               ))}
             </div>
             <div className="row-actions payment-warning-actions">
-              <button type="button" className="primary action-button" onClick={() => handleSubmit(null, true)} disabled={saving}>Yes, save payment</button>
+              <button type="button" className="primary action-button" onClick={() => handleSubmit(null, true)} disabled={saving}>{saving ? <Loader small /> : null} Yes, save payment</button>
               <button type="button" className="action-button secondary-button" onClick={() => setWarning(null)} disabled={saving}>No, let me correct it</button>
             </div>
           </div>

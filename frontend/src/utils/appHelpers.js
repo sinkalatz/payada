@@ -538,6 +538,14 @@ export function useAuthProfile() {
           return;
         }
 
+        // Immediately display the workspace Splash loader instead of leaving the login UI idle.
+        setState((prev) => ({
+          loading: true,
+          user,
+          profile: prev.user?.uid === user.uid ? prev.profile : null,
+          error: "",
+        }));
+
         const userRef = doc(db, "users", user.uid);
         let snap = await getDoc(userRef);
         if (!snap.exists() && !user.isCustomSession) {
@@ -578,45 +586,64 @@ export function useAuthProfile() {
           await startUserSession(user, activeUserDocId, null);
         } else {
           const profileData = normalizeClientProfile(snap.data(), activeUserDocId);
-          const loginPatch = {};
-          if (!user.isCustomSession) {
-            loginPatch.lastLoginAt = serverTimestamp();
+          const localSessionId = getActiveSessionId() || getLocalSessionId();
+          if (profileData?.activeSessionId && localSessionId && profileData.activeSessionId !== localSessionId) {
+            clearLocalSessionId();
+            unifiedSignOut();
+            setState({ loading: false, user: null, profile: null, error: "" });
+            return;
           }
-          if (profileData.status === "pending_token" && !parseTimestampMs(profileData.tokenDeadlineAt)) {
-            loginPatch.tokenDeadlineAt = tokenDeadline();
-          }
-          if (user.displayName && !profileData.name) {
-            loginPatch.name = user.displayName;
-          }
-          if (user.photoURL && user.photoURL !== profileData.photoURL) {
-            loginPatch.photoURL = user.photoURL;
-          }
-          if (Object.keys(loginPatch).length > 0) {
-            await updateDoc(activeUserRef, loginPatch);
-          }
-          if (profileData.role === "super_admin" && profileData.status === "approved") {
-            const bootstrapRef = doc(db, "systemSettings", BOOTSTRAP_SETTINGS_ID);
-            const bootstrapSnap = await getDoc(bootstrapRef);
-            if (!bootstrapSnap.exists()) {
-              await setDoc(bootstrapRef, {
-                installed: true,
-                firstSuperAdminUid: activeUserDocId,
-                firstSuperAdminEmail: String(user.email || profileData.email || "").toLowerCase(),
-                createdAt: serverTimestamp(),
-                migratedFromExistingSuperAdmin: true,
+
+          // Open workspace immediately using the verified profile snapshot, then finish housekeeping in background.
+          setState({ loading: false, user, profile: profileData, error: "" });
+
+          const runPostLoginHousekeeping = async () => {
+            const loginPatch = {};
+            if (!user.isCustomSession) {
+              loginPatch.lastLoginAt = serverTimestamp();
+            }
+            if (profileData.status === "pending_token" && !parseTimestampMs(profileData.tokenDeadlineAt)) {
+              loginPatch.tokenDeadlineAt = tokenDeadline();
+            }
+            if (user.displayName && !profileData.name) {
+              loginPatch.name = user.displayName;
+            }
+            if (user.photoURL && user.photoURL !== profileData.photoURL) {
+              loginPatch.photoURL = user.photoURL;
+            }
+            if (Object.keys(loginPatch).length > 0) {
+              await updateDoc(activeUserRef, loginPatch).catch(() => {});
+            }
+            if (profileData.role === "super_admin" && profileData.status === "approved") {
+              const bootstrapRef = doc(db, "systemSettings", BOOTSTRAP_SETTINGS_ID);
+              const bootstrapSnap = await getDoc(bootstrapRef).catch(() => null);
+              if (bootstrapSnap && !bootstrapSnap.exists()) {
+                await setDoc(bootstrapRef, {
+                  installed: true,
+                  firstSuperAdminUid: activeUserDocId,
+                  firstSuperAdminEmail: String(user.email || profileData.email || "").toLowerCase(),
+                  createdAt: serverTimestamp(),
+                  migratedFromExistingSuperAdmin: true,
+                }).catch(() => {});
+              }
+            }
+            await startUserSession(user, activeUserDocId, profileData).catch(() => {});
+            if (!user.isCustomSession) {
+              recordActivity({
+                action: "auth.sign_in",
+                actor: { ...profileData, uid: activeUserDocId, email: user.email },
+                schoolId: profileData.schoolId || null,
+                entity: "users",
+                entityId: activeUserDocId,
+                details: { email: user.email },
               });
             }
-          }
-          await startUserSession(user, activeUserDocId, profileData);
-          if (!user.isCustomSession) {
-            recordActivity({
-              action: "auth.sign_in",
-              actor: { ...profileData, uid: activeUserDocId, email: user.email },
-              schoolId: profileData.schoolId || null,
-              entity: "users",
-              entityId: activeUserDocId,
-              details: { email: user.email },
-            });
+          };
+
+          if (user.isCustomSession) {
+            void runPostLoginHousekeeping();
+          } else {
+            await runPostLoginHousekeeping();
           }
         }
 

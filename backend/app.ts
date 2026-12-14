@@ -78,7 +78,7 @@ import {
   type MirrorOp,
 } from "./sqliteMirror.ts";
 import { generateMigrationSql } from "./migrationSql.ts";
-import { getGitUpdateStatus, pullGitUpdates } from "./gitUpdater.ts";
+import { getGitUpdateStatus, pullGitUpdates, saveGitUpdateConfig } from "./gitUpdater.ts";
 
 function getFirebaseAdminAuth(projectId?: string) {
   const targetProject = String(
@@ -3559,6 +3559,21 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Failed to check Git updates.";
       return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/admin/git-update/config", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const repoUrl = String(req.body?.repoUrl || "").trim();
+      const branch = String(req.body?.branch || "").trim();
+      const status = await saveGitUpdateConfig({ repoUrl, branch });
+      return res.json(status);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to save Git repository link.";
+      return res.status(400).json({ error: message });
     }
   });
 

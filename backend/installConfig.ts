@@ -34,6 +34,8 @@ export interface RuntimeInstallConfig {
   backupDatabases?: BackupDbTarget[];
   googleClientId?: string;
   allowedOrigins?: string[];
+  gitRepoUrl?: string;
+  gitBranch?: string;
   installedAt?: string;
   installedByEmail?: string;
 }
@@ -308,6 +310,8 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       googleClientId: envGoogleClientId || stored?.googleClientId || "",
       firebaseConfig: stored?.firebaseConfig || null,
       backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
+      gitRepoUrl: stored?.gitRepoUrl || "",
+      gitBranch: stored?.gitBranch || "",
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -322,6 +326,8 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       googleClientId: envGoogleClientId || stored?.googleClientId || "",
       firebaseConfig: stored?.firebaseConfig || null,
       backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
+      gitRepoUrl: stored?.gitRepoUrl || "",
+      gitBranch: stored?.gitBranch || "",
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -345,6 +351,8 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       googleClientId: envGoogleClientId || stored?.googleClientId || "",
       firebaseConfig: stored?.firebaseConfig || null,
       backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
+      gitRepoUrl: stored?.gitRepoUrl || "",
+      gitBranch: stored?.gitBranch || "",
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -355,6 +363,8 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       ...stored,
       backupDatabases: Array.isArray(stored.backupDatabases) ? stored.backupDatabases : [],
       googleClientId: envGoogleClientId || stored.googleClientId || "",
+      gitRepoUrl: stored.gitRepoUrl || "",
+      gitBranch: stored.gitBranch || "",
     };
   }
 
@@ -401,6 +411,8 @@ export function saveRuntimeInstallConfig(next: RuntimeInstallConfig): RuntimeIns
     allowedOrigins: Array.isArray(next.allowedOrigins)
       ? [...new Set(next.allowedOrigins.map((o) => String(o || "").trim().replace(/\/+$/, "")).filter(Boolean))]
       : undefined,
+    gitRepoUrl: next.gitRepoUrl ? String(next.gitRepoUrl).trim() : "",
+    gitBranch: next.gitBranch ? String(next.gitBranch).trim() : "",
     installedAt: next.installedAt || new Date().toISOString(),
     installedByEmail: next.installedByEmail || "",
   };
