@@ -19,8 +19,10 @@ import {
   testBackendConnection,
   unifiedSignOut,
   updateDoc,
+  verifySchoolAccessToken,
 } from "../services/dbClient";
 import { auth, isFirebaseReady } from "../services/firebase";
+import { readSessionEndedNotice } from "../router";
 import BrandMark from "../components/BrandMark";
 import { GoogleGsiButton } from "../components/InstallWizard";
 import { Loader, LoadingOverlay } from "../components/UiPrimitives";
@@ -38,7 +40,18 @@ import {
 } from "../utils/appHelpers";
 
 export function ModuleChooser({ user, profile, onChoose }) {
+  const [signingOut, setSigningOut] = useState(false);
   const canUsePayroll = canAccessPayrollModule(profile);
+
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await logoutUser("manual", profile?.docId || profile?.uid || user?.uid || "");
+    } finally {
+      setSigningOut(false);
+    }
+  }
 
   const options = [
     {
@@ -70,7 +83,10 @@ export function ModuleChooser({ user, profile, onChoose }) {
             </div>
           </div>
           <div className="row-actions" style={{ flexWrap: "wrap", gap: 8 }}>
-            <button className="action-button secondary-button" onClick={() => logoutUser("manual")}><LogOut size={17} /> Sign out</button>
+            <button className="action-button secondary-button" disabled={signingOut} onClick={handleSignOut}>
+              {signingOut ? <Loader small /> : <LogOut size={17} />}
+              {signingOut ? "Signing out..." : "Sign out"}
+            </button>
           </div>
         </header>
         <div className="module-choice-grid">
@@ -97,9 +113,10 @@ export function ModuleChooser({ user, profile, onChoose }) {
 
 export function AuthScreen({ installStatus, installNotice = "", onRefreshInstallStatus, initialMode = "signin", onModeChange }) {
   const [mode, setMode] = useState(() => (initialMode === "signup" ? "signup" : "signin"));
-  const [form, setForm] = useState({ name: "", username: "", email: "", password: "" });
+  const [form, setForm] = useState({ name: "", username: "", email: "", password: "", tokenCode: "" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const sessionEndedNotice = readSessionEndedNotice();
   const [bootstrapReady, setBootstrapReady] = useState(null);
   const [showApiConfig, setShowApiConfig] = useState(false);
   const [apiUrlInput, setApiUrlInput] = useState(() => getConfiguredBackendUrl());
@@ -165,6 +182,7 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
             username: form.username,
             email,
             password: form.password,
+            tokenCode: form.tokenCode.trim().toUpperCase(),
           });
           succeeded = true;
         } else {
@@ -193,23 +211,54 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
         }
       } else if (mode === "signup") {
         if (!auth) throw new Error("Firebase is not configured.");
+        const normalizedToken = form.tokenCode.trim().toUpperCase();
         const credential = await createUserWithEmailAndPassword(auth, email, form.password);
-        await updateProfile(credential.user, { displayName: form.name || form.username });
-        await setDoc(doc(db, "users", credential.user.uid), {
-          uid: credential.user.uid,
-          name: form.name,
-          username: form.username,
-          email,
-          photoURL: "",
-          role: "staff",
-          status: "pending_token",
-          schoolId: null,
-          selectedYear: currentYear,
-          tokenDeadlineAt: tokenDeadline(),
-          createdAt: serverTimestamp(),
-          lastLoginAt: serverTimestamp(),
-        });
-        succeeded = true;
+        try {
+          if (normalizedToken) {
+            const tokenSnap = await getDoc(doc(db, "accessTokens", normalizedToken));
+            if (!tokenSnap.exists() || tokenSnap.data()?.status !== "active") {
+              throw new Error("Invalid or already used access token.");
+            }
+            const expMs = parseTimestampMs(tokenSnap.data()?.expiresAt);
+            if (expMs > 0 && expMs <= Date.now()) {
+              throw new Error("Access token has expired. Ask your admin to generate a new one.");
+            }
+          }
+          await updateProfile(credential.user, { displayName: form.name || form.username });
+          await setDoc(doc(db, "users", credential.user.uid), {
+            uid: credential.user.uid,
+            name: form.name,
+            username: form.username,
+            email,
+            photoURL: "",
+            role: "staff",
+            status: "pending_token",
+            schoolId: null,
+            selectedYear: currentYear,
+            tokenDeadlineAt: tokenDeadline(),
+            createdAt: serverTimestamp(),
+            lastLoginAt: serverTimestamp(),
+          });
+          if (normalizedToken) {
+            const verifyRes = await verifySchoolAccessToken({
+              code: normalizedToken,
+              user: credential.user,
+              profile: { uid: credential.user.uid, email },
+            });
+            recordActivity({
+              action: "auth.token_verified",
+              actor: { uid: credential.user.uid, email },
+              schoolId: verifyRes.schoolId || null,
+              entity: "accessTokens",
+              entityId: normalizedToken,
+              details: { tokenCode: normalizedToken, duringRegistration: true },
+            });
+          }
+          succeeded = true;
+        } catch (regErr) {
+          await deleteUser(credential.user).catch(() => {});
+          throw regErr;
+        }
       } else {
         if (!auth) throw new Error("Firebase is not configured.");
         await signInWithEmailAndPassword(auth, email, form.password);
@@ -342,6 +391,23 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
         </div>
 
         {installNotice && !error && <p className="success">{installNotice}</p>}
+        {!installNotice && !error && mode === "signin" && sessionEndedNotice && (
+          <p className="notice">
+            {sessionEndedNotice.reason === "idle_timeout"
+              ? "Your session ended due to inactivity. Sign in again to return to your last page."
+              : sessionEndedNotice.reason === "pc_locked"
+                ? "Your session ended automatically because your PC/screen was locked or asleep. Sign in again to return to your last page."
+                : sessionEndedNotice.reason === "max_session_expired"
+                  ? "Your maximum session duration expired. Sign in again to return to your last page."
+                  : sessionEndedNotice.reason === "admin_revoked"
+                    ? "Your session was ended by an administrator. Sign in again to continue."
+                    : sessionEndedNotice.reason === "browser_closed"
+                      ? "Your session ended because the browser window was closed. Sign in again to return to your last page."
+                      : sessionEndedNotice.reason === "session_revoked"
+                        ? "Your session ended because this account signed in on another device."
+                        : "Your session ended. Sign in again to return to your last page."}
+          </p>
+        )}
 
         {firstInstall && (
           <p className="notice">
@@ -358,6 +424,17 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
           )}
           <label>Email<input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></label>
           <label>Password<input required type="password" minLength={6} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} /></label>
+          {mode === "signup" && (
+            <label>
+              Access token (from admin — optional to verify now)
+              <input
+                maxLength={12}
+                placeholder="e.g. A7K9M2PQ"
+                value={form.tokenCode}
+                onChange={(e) => setForm({ ...form, tokenCode: e.target.value.toUpperCase() })}
+              />
+            </label>
+          )}
           {error && <p className="error">{error}</p>}
           <button className="primary" disabled={busy || (firstInstall && mode === "signup")}>{busy ? <Loader small /> : mode === "signup" ? "Create account" : "Sign in"}</button>
         </form>
@@ -540,6 +617,7 @@ export function TokenGate({ user, profile }) {
   const [remaining, setRemaining] = useState(TOKEN_WINDOW_MS);
   const deletingRef = useRef(false);
   const fallbackDeadlineRef = useRef(Date.now() + TOKEN_WINDOW_MS);
+  const targetUserDocId = profile?.docId || profile?.uid || user.uid;
 
   useEffect(() => {
     if (profile?.status !== "pending_token") return undefined;
@@ -547,7 +625,7 @@ export function TokenGate({ user, profile }) {
     const explicitEnd = parseTimestampMs(profile.tokenDeadlineAt);
     if (!explicitEnd && !deletingRef.current) {
       fallbackDeadlineRef.current = Date.now() + TOKEN_WINDOW_MS;
-      updateDoc(doc(db, "users", user.uid), {
+      updateDoc(doc(db, "users", targetUserDocId), {
         tokenDeadlineAt: tokenDeadline(),
       }).catch(() => {});
     }
@@ -560,14 +638,14 @@ export function TokenGate({ user, profile }) {
 
       if (next === 0) {
         deletingRef.current = true;
-        await removeUnverifiedAccount(user.uid);
+        await removeUnverifiedAccount(targetUserDocId);
       }
     };
 
     tick();
     const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
-  }, [profile?.status, profile?.tokenDeadlineAt, user.uid]);
+  }, [profile?.status, profile?.tokenDeadlineAt, targetUserDocId]);
 
   async function removeUnverifiedAccount(uid) {
     try {
@@ -577,7 +655,7 @@ export function TokenGate({ user, profile }) {
       } else {
         await deleteUser(user);
       }
-    } catch (err) {
+    } catch {
       deletingRef.current = false;
       setError("Your token time has expired. Please sign out and contact the administrator if the account remains visible.");
     }
@@ -588,42 +666,17 @@ export function TokenGate({ user, profile }) {
     setError("");
     setBusy(true);
     try {
-      const normalized = code.trim().toUpperCase();
-      const tokenRef = doc(db, "accessTokens", normalized);
-      const tokenSnap = await getDoc(tokenRef);
-
-      if (!tokenSnap.exists() || tokenSnap.data().status !== "active") {
-        throw new Error("Invalid or already used token.");
-      }
-
-      const token = tokenSnap.data();
-      if (token.expiresAt?.toMillis?.() && token.expiresAt.toMillis() <= Date.now()) {
-        throw new Error("Token has expired.");
-      }
-      await updateDoc(tokenRef, {
-        status: "used",
-        usedBy: user.uid,
-        usedByEmail: user.email,
-        usedAt: serverTimestamp(),
-      });
-      await updateDoc(doc(db, "users", user.uid), {
-        status: "token_verified",
-        schoolId: token.schoolId,
-        tokenCode: normalized,
-        tokenDeadlineAt: null,
-        tokenVerifiedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const result = await verifySchoolAccessToken({ code, user, profile });
       recordActivity({
         action: "auth.token_verified",
-        actor: { ...profile, uid: user.uid, email: user.email },
-        schoolId: token.schoolId,
+        actor: { ...profile, uid: targetUserDocId, email: user.email },
+        schoolId: result.schoolId || null,
         entity: "accessTokens",
-        entityId: normalized,
-        details: { tokenCode: normalized },
+        entityId: result.code,
+        details: { tokenCode: result.code },
       });
     } catch (err) {
-      setError(err.message);
+      setError(err?.message || "Failed to verify access token.");
     } finally {
       setBusy(false);
     }
@@ -652,13 +705,25 @@ export function TokenGate({ user, profile }) {
           <button className="primary" disabled={busy || remaining === 0}>{busy ? <Loader small /> : "Verify token"}</button>
         </form>
         {error && <p className="error">{error}</p>}
-        <button className="action-button secondary-button" onClick={() => logoutUser("manual")}>Sign out</button>
+        <button className="action-button secondary-button" disabled={busy} onClick={() => logoutUser("manual", targetUserDocId)}>Sign out</button>
       </div>
     </main>
   );
 }
 
 export function PendingApproval({ profile, tokenVerified = false }) {
+  const [signingOut, setSigningOut] = useState(false);
+
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await logoutUser("manual", profile?.docId || profile?.uid || "");
+    } finally {
+      setSigningOut(false);
+    }
+  }
+
   return (
     <main className="pending">
       <div className="pending-card">
@@ -666,7 +731,10 @@ export function PendingApproval({ profile, tokenVerified = false }) {
         <h1>{tokenVerified ? "Token accepted" : "Account pending approval"}</h1>
         <p>{tokenVerified ? "An administrator must now assign your role before you can use the system." : "An administrator must approve this account and assign it to a school before you can use the system."}</p>
         <p className="muted">{profile?.email}</p>
-        <button className="action-button secondary-button" onClick={() => logoutUser("manual")}>Sign out</button>
+        <button className="action-button secondary-button" disabled={signingOut} onClick={handleSignOut}>
+          {signingOut ? <Loader small /> : <LogOut size={16} />}
+          {signingOut ? "Signing out..." : "Sign out"}
+        </button>
       </div>
     </main>
   );

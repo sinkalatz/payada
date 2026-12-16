@@ -111,7 +111,7 @@ service cloud.firestore {
         && request.time < resource.data.expiresAt
         && request.resource.data.status == "used"
         && request.resource.data.usedBy == request.auth.uid
-        && request.resource.data.usedByEmail == request.auth.token.email
+        && (!("email" in request.auth.token) || request.resource.data.usedByEmail.lower() == request.auth.token.email.lower())
         && request.resource.data.schoolId == resource.data.schoolId
         && request.resource.data.code == resource.data.code
         && request.resource.data.diff(resource.data).changedKeys().hasOnly(["status", "usedBy", "usedByEmail", "usedAt", "updatedAt"]);
@@ -289,6 +289,7 @@ service cloud.firestore {
 
     match /systemSettings/{settingId} {
       allow get: if settingId == "bootstrap"
+        || (settingId == "sessionPolicy" && signedIn())
         || (settingId == "academicYears" && (isApprovedStaff() || isSchoolAdmin()))
         || (settingId == "whatsapp" && isSchoolAdmin())
         || isSuperAdmin();

@@ -28,6 +28,7 @@ import {
 } from "../services/dbClient";
 import { auth } from "../services/firebase";
 import { triggerBlobDownload } from "../services/backup";
+import { clearLastAuthenticatedRoute, markLastRouteEndedBySession, resetManualSignOutLock } from "../router";
 
 export const money = new Intl.NumberFormat("en-TZ", {
   style: "currency",
@@ -38,7 +39,46 @@ export const collectionCache = new Map();
 
 export const TOKEN_WINDOW_MS = 5 * 60 * 1000;
 export const IDLE_LOGOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_SESSION_POLICY = {
+  idleTimeoutMinutes: 15,
+  lockTimeoutMinutes: 2,
+  sleepLockGraceSeconds: 60,
+  warningSeconds: 30,
+  maxSessionHours: 12,
+  singleDeviceOnly: true,
+  restoreLastPageOnTimeout: true,
+  requireReauthOnBrowserClose: false,
+  logoutOnSleepDetect: true,
+  sessionRevokedBeforeMs: 0,
+};
+
+function clampPolicyInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function normalizeSessionPolicy(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  return {
+    idleTimeoutMinutes: clampPolicyInt(src.idleTimeoutMinutes, DEFAULT_SESSION_POLICY.idleTimeoutMinutes, 1, 480),
+    lockTimeoutMinutes: clampPolicyInt(src.lockTimeoutMinutes, DEFAULT_SESSION_POLICY.lockTimeoutMinutes, 0, 120),
+    sleepLockGraceSeconds: clampPolicyInt(src.sleepLockGraceSeconds, DEFAULT_SESSION_POLICY.sleepLockGraceSeconds, 10, 600),
+    warningSeconds: clampPolicyInt(src.warningSeconds, DEFAULT_SESSION_POLICY.warningSeconds, 0, 300),
+    maxSessionHours: clampPolicyInt(src.maxSessionHours, DEFAULT_SESSION_POLICY.maxSessionHours, 1, 168),
+    singleDeviceOnly: src.singleDeviceOnly === undefined ? DEFAULT_SESSION_POLICY.singleDeviceOnly : Boolean(src.singleDeviceOnly),
+    restoreLastPageOnTimeout:
+      src.restoreLastPageOnTimeout === undefined ? DEFAULT_SESSION_POLICY.restoreLastPageOnTimeout : Boolean(src.restoreLastPageOnTimeout),
+    requireReauthOnBrowserClose:
+      src.requireReauthOnBrowserClose === undefined ? DEFAULT_SESSION_POLICY.requireReauthOnBrowserClose : Boolean(src.requireReauthOnBrowserClose),
+    logoutOnSleepDetect:
+      src.logoutOnSleepDetect === undefined ? DEFAULT_SESSION_POLICY.logoutOnSleepDetect : Boolean(src.logoutOnSleepDetect),
+    sessionRevokedBeforeMs: clampPolicyInt(src.sessionRevokedBeforeMs, 0, 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+
 export const SESSION_STORAGE_KEY = "schoolFeesActiveSessionId";
+export const SESSION_STARTED_AT_KEY = "sfm_session_started_at_v1";
 export const ACTIVE_MODULE_STORAGE_KEY = "schoolFeesActiveModule";
 export const BOOTSTRAP_SETTINGS_ID = "bootstrap";
 export const DEFAULT_WHATSAPP_TEMPLATE = "Hello, your login token for {school} is {token}. It expires in {minutes} minutes.";
@@ -89,14 +129,35 @@ export function getLocalSessionId() {
 export function setLocalSessionId(sessionId) {
   try {
     window.localStorage.setItem(SESSION_STORAGE_KEY, sessionId);
+    if (!window.sessionStorage.getItem(SESSION_STARTED_AT_KEY)) {
+      window.sessionStorage.setItem(SESSION_STARTED_AT_KEY, String(Date.now()));
+    }
   } catch {
     // Local storage can be unavailable in private browsing modes.
+  }
+}
+
+export function getLocalSessionStartedAt() {
+  try {
+    const raw = Number(window.sessionStorage.getItem(SESSION_STARTED_AT_KEY) || 0);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setLocalSessionStartedAt(ms = Date.now()) {
+  try {
+    window.sessionStorage.setItem(SESSION_STARTED_AT_KEY, String(ms));
+  } catch {
+    // ignore storage errors
   }
 }
 
 export function clearLocalSessionId() {
   try {
     window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    window.sessionStorage.removeItem(SESSION_STARTED_AT_KEY);
   } catch {
     // Local storage can be unavailable in private browsing modes.
   }
@@ -494,28 +555,50 @@ export async function createInitialSuperAdminIfAllowed(user, userRef) {
   return true;
 }
 
-export async function logoutUser(reason = "manual", profileDocId = "") {
-  const user = getActiveAuthUser();
-  const sessionId = getLocalSessionId();
-  const docId = String(profileDocId || user?.uid || "").trim();
-  try {
-    if (user && sessionId && docId) {
-      await updateDoc(doc(db, "users", docId), {
-        activeSessionId: "",
-        activeSessionEndedAt: serverTimestamp(),
-        activeSessionEndReason: reason,
-      });
+let activeLogoutPromise = null;
+
+export async function logoutUser(reason = "manual", profileDocId = "", options = {}) {
+  if (activeLogoutPromise) return activeLogoutPromise;
+
+  activeLogoutPromise = (async () => {
+    const isManual = reason === "manual";
+    if (isManual || options.restoreLastPage === false) {
+      clearLastAuthenticatedRoute();
+    } else {
+      markLastRouteEndedBySession(reason, options.returnPath || "");
     }
-  } catch (error) {
-    console.warn("Session cleanup failed", error);
-  } finally {
-    clearWarmQueryStorage();
-    clearAllSharedSubscriptions();
-    collectionCache.clear();
-    clearLocalSessionId();
-    clearLocalActiveModule();
-    await unifiedSignOut();
-  }
+
+    const user = getActiveAuthUser();
+    const sessionId = getLocalSessionId();
+    const docId = String(profileDocId || user?.uid || "").trim();
+    const isCustom = Boolean(user?.isCustomSession);
+
+    try {
+      // In Firebase-only mode, attempt a quick non-blocking profile session clear before Firebase signOut drops auth credentials.
+      if (user && !isCustom && sessionId && docId) {
+        await Promise.race([
+          updateDoc(doc(db, "users", docId), {
+            activeSessionId: "",
+            activeSessionEndedAt: serverTimestamp(),
+            activeSessionEndReason: reason,
+          }).catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      }
+    } catch (error) {
+      console.warn("Session cleanup failed", error);
+    } finally {
+      clearWarmQueryStorage();
+      clearAllSharedSubscriptions();
+      collectionCache.clear();
+      clearLocalSessionId();
+      clearLocalActiveModule();
+      await unifiedSignOut(reason);
+      activeLogoutPromise = null;
+    }
+  })();
+
+  return activeLogoutPromise;
 }
 
 export function useAuthProfile() {
@@ -523,19 +606,32 @@ export function useAuthProfile() {
 
   useEffect(() => {
     let profileUnsubscribe = null;
+    let authEventSeq = 0;
+    let cancelled = false;
     if (auth) {
       setPersistence(auth, browserLocalPersistence).catch((error) => console.error("Auth persistence failed", error));
     }
     const authUnsubscribe = onUnifiedAuthStateChanged(async (user) => {
+      const mySeq = ++authEventSeq;
       try {
-        if (profileUnsubscribe) profileUnsubscribe();
+        if (profileUnsubscribe) {
+          profileUnsubscribe();
+          profileUnsubscribe = null;
+        }
         clearAllSharedSubscriptions();
         collectionCache.clear();
 
         if (!user) {
           clearWarmQueryStorage();
-          setState({ loading: false, user: null, profile: null, error: "" });
+          if (!cancelled && mySeq === authEventSeq) {
+            setState({ loading: false, user: null, profile: null, error: "" });
+          }
           return;
+        }
+
+        resetManualSignOutLock();
+        if (!getLocalSessionStartedAt()) {
+          setLocalSessionStartedAt(Date.now());
         }
 
         // Immediately display the workspace Splash loader instead of leaving the login UI idle.
@@ -548,10 +644,14 @@ export function useAuthProfile() {
 
         const userRef = doc(db, "users", user.uid);
         let snap = await getDoc(userRef);
+        if (cancelled || mySeq !== authEventSeq) return;
+
         if (!snap.exists() && !user.isCustomSession) {
           const synced = await syncExistingFirebaseUserToNeon(user.uid);
+          if (cancelled || mySeq !== authEventSeq) return;
           if (synced) {
             snap = await getDoc(userRef);
+            if (cancelled || mySeq !== authEventSeq) return;
           }
         }
 
@@ -560,6 +660,7 @@ export function useAuthProfile() {
 
         if (!snap.exists()) {
           const bootstrapped = await createInitialSuperAdminIfAllowed(user, activeUserRef);
+          if (cancelled || mySeq !== authEventSeq) return;
           if (!bootstrapped) {
             await setDoc(activeUserRef, {
               uid: user.uid,
@@ -575,6 +676,7 @@ export function useAuthProfile() {
               createdAt: serverTimestamp(),
               lastLoginAt: serverTimestamp(),
             });
+            if (cancelled || mySeq !== authEventSeq) return;
           }
           recordActivity({
             action: bootstrapped ? "auth.initial_super_admin_created" : "auth.account_created",
@@ -584,20 +686,41 @@ export function useAuthProfile() {
             details: { email: user.email },
           });
           await startUserSession(user, activeUserDocId, null);
+          if (cancelled || mySeq !== authEventSeq) return;
         } else {
           const profileData = normalizeClientProfile(snap.data(), activeUserDocId);
           const localSessionId = getActiveSessionId() || getLocalSessionId();
           if (profileData?.activeSessionId && localSessionId && profileData.activeSessionId !== localSessionId) {
-            clearLocalSessionId();
-            unifiedSignOut();
-            setState({ loading: false, user: null, profile: null, error: "" });
-            return;
+            const policySnap = await getDoc(doc(db, "systemSettings", "sessionPolicy")).catch(() => null);
+            if (cancelled || mySeq !== authEventSeq) return;
+            const policy = normalizeSessionPolicy(policySnap?.exists?.() ? policySnap.data() : null);
+            if (policy.singleDeviceOnly !== false) {
+              if (policy.restoreLastPageOnTimeout !== false) {
+                markLastRouteEndedBySession("session_revoked");
+              } else {
+                clearLastAuthenticatedRoute();
+              }
+              clearLocalSessionId();
+              await unifiedSignOut("session_revoked");
+              if (!cancelled && mySeq === authEventSeq) {
+                setState({ loading: false, user: null, profile: null, error: "" });
+              }
+              return;
+            }
+          }
+
+          if (profileData?.activeSessionStartedAt) {
+            const startedMs = parseTimestampMs(profileData.activeSessionStartedAt);
+            if (startedMs > 0) setLocalSessionStartedAt(startedMs);
           }
 
           // Open workspace immediately using the verified profile snapshot, then finish housekeeping in background.
-          setState({ loading: false, user, profile: profileData, error: "" });
+          if (!cancelled && mySeq === authEventSeq) {
+            setState({ loading: false, user, profile: profileData, error: "" });
+          }
 
           const runPostLoginHousekeeping = async () => {
+            if (cancelled || mySeq !== authEventSeq) return;
             const loginPatch = {};
             if (!user.isCustomSession) {
               loginPatch.lastLoginAt = serverTimestamp();
@@ -614,9 +737,11 @@ export function useAuthProfile() {
             if (Object.keys(loginPatch).length > 0) {
               await updateDoc(activeUserRef, loginPatch).catch(() => {});
             }
+            if (cancelled || mySeq !== authEventSeq) return;
             if (profileData.role === "super_admin" && profileData.status === "approved") {
               const bootstrapRef = doc(db, "systemSettings", BOOTSTRAP_SETTINGS_ID);
               const bootstrapSnap = await getDoc(bootstrapRef).catch(() => null);
+              if (cancelled || mySeq !== authEventSeq) return;
               if (bootstrapSnap && !bootstrapSnap.exists()) {
                 await setDoc(bootstrapRef, {
                   installed: true,
@@ -627,7 +752,9 @@ export function useAuthProfile() {
                 }).catch(() => {});
               }
             }
+            if (cancelled || mySeq !== authEventSeq) return;
             await startUserSession(user, activeUserDocId, profileData).catch(() => {});
+            if (cancelled || mySeq !== authEventSeq) return;
             if (!user.isCustomSession) {
               recordActivity({
                 action: "auth.sign_in",
@@ -647,25 +774,39 @@ export function useAuthProfile() {
           }
         }
 
+        if (cancelled || mySeq !== authEventSeq) return;
         profileUnsubscribe = onSnapshot(
           activeUserRef,
           (fresh) => {
+            if (cancelled || mySeq !== authEventSeq) return;
             const profileData = fresh.exists() ? normalizeClientProfile(fresh.data(), fresh.id || activeUserDocId) : null;
             const localSessionId = getActiveSessionId() || getLocalSessionId();
-            if (profileData?.activeSessionId && localSessionId && profileData.activeSessionId !== localSessionId) {
+            const isAdminRevoked =
+              profileData &&
+              !profileData.activeSessionId &&
+              profileData.activeSessionEndReason === "admin_revoked" &&
+              parseTimestampMs(profileData.activeSessionEndedAt) >= getLocalSessionStartedAt() - 2000;
+            const isMismatchedSession =
+              profileData?.activeSessionId && localSessionId && profileData.activeSessionId !== localSessionId;
+
+            if (isAdminRevoked || isMismatchedSession) {
+              const endReason = isAdminRevoked ? "admin_revoked" : "session_revoked";
+              markLastRouteEndedBySession(endReason);
               clearLocalSessionId();
-              unifiedSignOut();
+              void unifiedSignOut(endReason);
               setState({ loading: false, user: null, profile: null, error: "" });
               return;
             }
             setState({ loading: false, user, profile: profileData, error: "" });
           },
           (error) => {
+            if (cancelled || mySeq !== authEventSeq) return;
             console.error("Profile listener failed", error);
             setState({ loading: false, user, profile: null, error: error.message || "Failed to load profile." });
           },
         );
       } catch (error) {
+        if (cancelled || mySeq !== authEventSeq) return;
         console.error("Auth profile load failed", error);
         setState({ loading: false, user: null, profile: null, error: error.message || "Failed to load account." });
         unifiedSignOut().catch(() => {});
@@ -673,6 +814,8 @@ export function useAuthProfile() {
     });
 
     return () => {
+      cancelled = true;
+      authEventSeq += 1;
       if (profileUnsubscribe) profileUnsubscribe();
       authUnsubscribe();
     };

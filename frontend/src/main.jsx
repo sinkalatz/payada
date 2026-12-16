@@ -12,6 +12,7 @@ import {
   ChevronDown,
   CircleDollarSign,
   ClipboardList,
+  Clock,
   Database,
   Download,
   FileDown,
@@ -25,6 +26,7 @@ import {
   ReceiptText,
   RefreshCw,
   Route,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -43,6 +45,7 @@ import {
   fetchGitUpdateStatus,
   fetchSchoolSummary,
   getInstallStatus,
+  onSnapshot,
   serverTimestamp,
   subscribeActiveDbReads,
   subscribeActiveDbWrites,
@@ -54,14 +57,18 @@ import { GitUpdateModal } from "./components/GitUpdateManager";
 import { FirstInstallWizard } from "./components/InstallWizard";
 import { AuthLoadError, Loader, Modal, PageLoadingSkeleton, Splash } from "./components/UiPrimitives";
 import {
+  clearSessionEndedNotice,
+  consumeManualSignOutFlag,
+  getSavedLastRouteForUser,
   isPreAuthPath,
   parseRoute,
   pathForAdminTab,
   pathForPage,
+  saveLastAuthenticatedRoute,
   useAppRouter,
 } from "./router";
 import {
-  IDLE_LOGOUT_MS,
+  DEFAULT_SESSION_POLICY,
   canAccessModule,
   canAccessPayrollModule,
   clearLocalActiveModule,
@@ -70,7 +77,10 @@ import {
   currentAcademicYear,
   currentYear,
   getLocalActiveModule,
+  getLocalSessionStartedAt,
   logoutUser,
+  normalizeSessionPolicy,
+  parseTimestampMs,
   prefetchSchoolWorkspace,
   recordActivity,
   roleLabel,
@@ -139,7 +149,7 @@ function SectionLoadingFallback() {
   return <PageLoadingSkeleton />;
 }
 
-const SUPER_ONLY_ADMIN_TABS = new Set(["whatsapp", "migration", "backup", "database"]);
+const SUPER_ONLY_ADMIN_TABS = new Set(["whatsapp", "session", "migration", "backup", "database"]);
 
 function isRoutePermitted(parsedRoute, profile) {
   if (!parsedRoute || parsedRoute.section === "unknown") return false;
@@ -174,6 +184,30 @@ function App() {
   const [installState, setInstallState] = useState({ loading: true, status: null });
   const [installNotice, setInstallNotice] = useState("");
 
+  const [sessionPolicy, setSessionPolicy] = useState(() => ({ ...DEFAULT_SESSION_POLICY }));
+  const [sessionWarningSeconds, setSessionWarningSeconds] = useState(0);
+  const currentRoutePathRef = useRef("");
+  const warningActiveRef = useRef(false);
+  const sessionGuardRef = useRef({
+    lastActivityAt: Date.now(),
+    hiddenSinceAt: 0,
+    lastTickAt: Date.now(),
+    lastSeenSyncAt: 0,
+    sessionStartedAt: Date.now(),
+    triggered: false,
+  });
+
+  useEffect(() => {
+    currentRoutePathRef.current = !isPreAuthPath(route.pathname) && route.section !== "unknown" ? route.fullPath : "";
+    if (user && !warningActiveRef.current) {
+      sessionGuardRef.current.lastActivityAt = Date.now();
+    }
+  }, [route.pathname, route.fullPath, route.section, user]);
+
+  useEffect(() => {
+    warningActiveRef.current = sessionWarningSeconds > 0;
+  }, [sessionWarningSeconds]);
+
   useEffect(() => {
     let active = true;
     getInstallStatus()
@@ -188,30 +222,170 @@ function App() {
     };
   }, []);
 
+  const hasUser = Boolean(user);
+  useEffect(() => {
+    if (!hasUser) {
+      setSessionPolicy({ ...DEFAULT_SESSION_POLICY });
+      setSessionWarningSeconds(0);
+      return undefined;
+    }
+    const policyRef = doc(db, "systemSettings", "sessionPolicy");
+    return onSnapshot(
+      policyRef,
+      (snap) => {
+        if (snap.exists()) {
+          setSessionPolicy(normalizeSessionPolicy(snap.data()));
+        } else {
+          setSessionPolicy({ ...DEFAULT_SESSION_POLICY });
+        }
+      },
+      () => {},
+    );
+  }, [hasUser]);
+
   useEffect(() => {
     if (!user) return undefined;
     const activeDocId = profile?.docId || profile?.uid || user.uid;
-    let timeoutId = null;
-    let lastSeenUpdate = 0;
-    const resetTimer = () => {
-      if (timeoutId) clearTimeout(timeoutId);
+    const startedAt = parseTimestampMs(profile?.activeSessionStartedAt) || getLocalSessionStartedAt() || Date.now();
+    const nowInit = Date.now();
+    const guard = sessionGuardRef.current;
+    guard.lastActivityAt = nowInit;
+    guard.hiddenSinceAt = typeof document !== "undefined" && document.hidden ? nowInit : 0;
+    guard.lastTickAt = nowInit;
+    guard.sessionStartedAt = startedAt;
+    guard.triggered = false;
+    setSessionWarningSeconds(0);
+
+    const idleLimitMs = Math.max(1, Number(sessionPolicy.idleTimeoutMinutes || 15)) * 60 * 1000;
+    const warningMs =
+      Number(sessionPolicy.warningSeconds || 0) > 0
+        ? Math.min(Number(sessionPolicy.warningSeconds) * 1000, Math.max(idleLimitMs - 5000, 0))
+        : 0;
+    const lockLimitMs =
+      Number(sessionPolicy.lockTimeoutMinutes || 0) > 0
+        ? Number(sessionPolicy.lockTimeoutMinutes) * 60 * 1000
+        : 0;
+    const sleepGraceMs = Math.max(10, Number(sessionPolicy.sleepLockGraceSeconds || 20)) * 1000;
+    const maxSessionMs = Math.max(1, Number(sessionPolicy.maxSessionHours || 12)) * 3600 * 1000;
+    const revokedBeforeMs = Number(sessionPolicy.sessionRevokedBeforeMs || 0);
+
+    const triggerSessionTimeout = (reason) => {
+      if (guard.triggered) return;
+      guard.triggered = true;
+      setSessionWarningSeconds(0);
+      logoutUser(reason, activeDocId, {
+        restoreLastPage: sessionPolicy.restoreLastPageOnTimeout !== false,
+        returnPath: currentRoutePathRef.current,
+      });
+    };
+
+    const evaluateSession = (now = Date.now()) => {
+      if (guard.triggered) return true;
+
+      if (profile?.role !== "super_admin" && revokedBeforeMs > startedAt + 2000) {
+        triggerSessionTimeout("admin_revoked");
+        return true;
+      }
+
+      if (startedAt > 0 && now - startedAt >= maxSessionMs) {
+        triggerSessionTimeout("max_session_expired");
+        return true;
+      }
+
+      const tickGapMs = now - guard.lastTickAt;
+      guard.lastTickAt = now;
+      if (sessionPolicy.logoutOnSleepDetect && tickGapMs > sleepGraceMs) {
+        triggerSessionTimeout("pc_locked");
+        return true;
+      }
+
+      if (lockLimitMs > 0 && guard.hiddenSinceAt > 0 && now - guard.hiddenSinceAt >= lockLimitMs) {
+        triggerSessionTimeout("pc_locked");
+        return true;
+      }
+
+      const idleElapsedMs = now - guard.lastActivityAt;
+      if (idleElapsedMs >= idleLimitMs) {
+        triggerSessionTimeout("idle_timeout");
+        return true;
+      }
+
+      if (warningMs > 0 && idleElapsedMs >= idleLimitMs - warningMs) {
+        const remSec = Math.max(1, Math.ceil((idleLimitMs - idleElapsedMs) / 1000));
+        setSessionWarningSeconds((prev) => (prev === remSec ? prev : remSec));
+      } else if (warningActiveRef.current) {
+        setSessionWarningSeconds(0);
+      }
+
+      return false;
+    };
+
+    const handleUserActivity = (event) => {
       const now = Date.now();
-      if (now - lastSeenUpdate > 60 * 1000) {
-        lastSeenUpdate = now;
+      if (evaluateSession(now)) return;
+      // If the warning modal is visible, ignore passive mousemove/scroll/focus so user confirms deliberately.
+      if (warningActiveRef.current && ["mousemove", "scroll", "focus"].includes(event?.type)) {
+        return;
+      }
+      guard.lastActivityAt = now;
+      if (warningActiveRef.current) {
+        setSessionWarningSeconds(0);
+      }
+      if (profile?.status === "approved" && now - guard.lastSeenSyncAt > 60 * 1000) {
+        guard.lastSeenSyncAt = now;
         updateDoc(doc(db, "users", activeDocId), { lastSeenAt: serverTimestamp() }).catch(() => {});
       }
-      timeoutId = setTimeout(() => {
-        logoutUser("idle_timeout", activeDocId);
-      }, IDLE_LOGOUT_MS);
     };
-    const events = ["mousemove", "mousedown", "click", "keydown", "input", "touchstart", "scroll", "focus"];
-    events.forEach((eventName) => window.addEventListener(eventName, resetTimer, { passive: true }));
-    resetTimer();
+
+    const handleVisibilityChange = () => {
+      const now = Date.now();
+      if (document.hidden) {
+        if (!guard.hiddenSinceAt) {
+          guard.hiddenSinceAt = now;
+        }
+      } else {
+        if (!evaluateSession(now)) {
+          guard.hiddenSinceAt = 0;
+        }
+      }
+    };
+
+    const handleWakeCheck = () => {
+      const now = Date.now();
+      if (!evaluateSession(now) && !document.hidden) {
+        guard.hiddenSinceAt = 0;
+      }
+    };
+
+    // Initial check immediately (catches admin revocation or already-expired max session)
+    if (evaluateSession(nowInit)) return undefined;
+
+    const activityEvents = ["mousemove", "mousedown", "click", "keydown", "input", "touchstart", "scroll", "focus"];
+    activityEvents.forEach((eventName) => window.addEventListener(eventName, handleUserActivity, { passive: true }));
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pageshow", handleWakeCheck);
+    document.addEventListener("resume", handleWakeCheck);
+
+    const intervalId = setInterval(() => {
+      evaluateSession(Date.now());
+    }, 1000);
+
     return () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      events.forEach((eventName) => window.removeEventListener(eventName, resetTimer));
+      clearInterval(intervalId);
+      activityEvents.forEach((eventName) => window.removeEventListener(eventName, handleUserActivity));
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pageshow", handleWakeCheck);
+      document.removeEventListener("resume", handleWakeCheck);
     };
-  }, [user, profile?.docId, profile?.uid]);
+  }, [
+    user,
+    profile?.docId,
+    profile?.uid,
+    profile?.role,
+    profile?.status,
+    profile?.activeSessionStartedAt,
+    sessionPolicy,
+  ]);
 
   useEffect(() => {
     if (!user && activeModule) {
@@ -234,10 +408,11 @@ function App() {
     }
 
     if (!user) {
+      const wasManualSignOut = consumeManualSignOutFlag();
       if (route.pathname === "/" || route.pathname === "/setup") {
         route.navigate("/login", { replace: true });
       } else if (!isPreAuthPath(route.pathname)) {
-        const targetNext = route.section !== "unknown" ? route.fullPath : "";
+        const targetNext = !wasManualSignOut && route.section !== "unknown" ? route.fullPath : "";
         const loginUrl = targetNext ? `/login?next=${encodeURIComponent(targetNext)}` : "/login";
         route.navigate(loginUrl, { replace: true });
       }
@@ -261,6 +436,11 @@ function App() {
     }
 
     // Approved authenticated user
+    const activeIdentity = {
+      uid: profile.docId || profile.uid || user.uid,
+      email: profile.email || user.email || "",
+    };
+
     if (route.module === "payroll" && canAccessPayrollModule(profile) && activeModule !== "payroll") {
       setLocalActiveModule("payroll");
       setActiveModule("payroll");
@@ -270,16 +450,27 @@ function App() {
     }
 
     if (isPreAuthPath(route.pathname) || route.pathname === "/" || route.section === "unknown") {
-      if (route.nextPath) {
+      const savedLastPath = getSavedLastRouteForUser(activeIdentity);
+      const candidateNext = route.nextPath || savedLastPath;
+      if (candidateNext) {
         const nextParsed = parseRoute(
-          route.nextPath.split("?")[0],
-          route.nextPath.includes("?") ? `?${route.nextPath.split("?")[1]}` : "",
+          candidateNext.split("?")[0],
+          candidateNext.includes("?") ? `?${candidateNext.split("?")[1]}` : "",
         );
         if (isRoutePermitted(nextParsed, profile)) {
-          route.navigate(route.nextPath, { replace: true });
+          if (nextParsed.module === "payroll" && canAccessPayrollModule(profile)) {
+            setLocalActiveModule("payroll");
+            setActiveModule("payroll");
+          } else if (nextParsed.module === "fees") {
+            setLocalActiveModule("fees");
+            setActiveModule("fees");
+          }
+          clearSessionEndedNotice();
+          route.navigate(candidateNext, { replace: true });
           return;
         }
       }
+      clearSessionEndedNotice();
       route.navigate(defaultApprovedPath(profile, activeModule), { replace: true });
       return;
     }
@@ -290,7 +481,11 @@ function App() {
       } else {
         route.navigate(defaultApprovedPath(profile, activeModule), { replace: true });
       }
+      return;
     }
+
+    clearSessionEndedNotice();
+    saveLastAuthenticatedRoute(route.fullPath, activeIdentity);
   }, [
     loading,
     installState.loading,
@@ -445,6 +640,51 @@ function App() {
           onModuleBack={leaveModule}
         />
       )}
+      {user && sessionWarningSeconds > 0 && (
+        <Modal
+          title="Session expiring soon"
+          onClose={() => {
+            const now = Date.now();
+            sessionGuardRef.current.lastActivityAt = now;
+            sessionGuardRef.current.lastTickAt = now;
+            setSessionWarningSeconds(0);
+          }}
+        >
+          <div className="form-stack">
+            <p className="notice">
+              No activity has been detected. Your session will automatically lock in{" "}
+              <strong>{sessionWarningSeconds}s</strong>.{" "}
+              {sessionPolicy.restoreLastPageOnTimeout
+                ? "When you sign back in, you will return to your exact last page."
+                : ""}
+            </p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="action-button secondary-button"
+                onClick={() => {
+                  setSessionWarningSeconds(0);
+                  logoutUser("manual", profile?.docId || profile?.uid || user.uid);
+                }}
+              >
+                <LogOut size={16} /> Sign out now
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  const now = Date.now();
+                  sessionGuardRef.current.lastActivityAt = now;
+                  sessionGuardRef.current.lastTickAt = now;
+                  setSessionWarningSeconds(0);
+                }}
+              >
+                <ShieldCheck size={16} /> Keep Working
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </Suspense>
   );
 }
@@ -466,12 +706,23 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
   const [schoolSummary, setSchoolSummary] = useState({ schools: [], statsBySchool: {} });
   const [gitUpdateModalOpen, setGitUpdateModalOpen] = useState(false);
   const [gitUpdateStatus, setGitUpdateStatus] = useState(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [activeReads, setActiveReads] = useState(0);
   const [activeWrites, setActiveWrites] = useState(0);
   const [openNavDropdowns, setOpenNavDropdowns] = useState({
     school_users: true,
     data_system: false,
   });
+
+  async function handleManualSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await logoutUser("manual", profile.docId);
+    } finally {
+      setSigningOut(false);
+    }
+  }
 
   useEffect(() => subscribeActiveDbReads(setActiveReads), []);
   useEffect(() => subscribeActiveDbWrites(setActiveWrites), []);
@@ -806,6 +1057,7 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
           label: "Data & System",
           icon: Database,
           children: [
+            { key: "admin:session", page: "admin", adminTab: "session", label: "Session Limits", icon: Clock },
             { key: "admin:migration", page: "admin", adminTab: "migration", label: "Excel & SQL Migration", icon: FileSpreadsheet },
             { key: "admin:backup", page: "admin", adminTab: "backup", label: "Backup & Restore", icon: Archive },
             { key: "admin:database", page: "admin", adminTab: "database", label: "Database & Updates", icon: Database },
@@ -1043,8 +1295,9 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
               <small>{user.email}</small>
             </div>
           </button>
-          <button type="button" className="sidebar-signout-btn" onClick={() => logoutUser("manual", profile.docId)}>
-            <LogOut size={16} /> Sign out
+          <button type="button" className="sidebar-signout-btn" disabled={signingOut} onClick={handleManualSignOut}>
+            {signingOut ? <Loader small /> : <LogOut size={16} />}
+            {signingOut ? "Signing out..." : "Sign out"}
           </button>
         </div>
       </aside>
@@ -1102,7 +1355,9 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
             <button className={`icon-button ${page === "profile" ? "active" : ""}`} onClick={() => navigateToPage("profile")} title="Profile & Security">
               <UserRound size={18} />
             </button>
-            <button className="icon-button" onClick={() => logoutUser("manual", profile.docId)} title="Sign out"><LogOut size={18} /></button>
+            <button className="icon-button" disabled={signingOut} onClick={handleManualSignOut} title="Sign out">
+              {signingOut ? <Loader small /> : <LogOut size={18} />}
+            </button>
           </div>
         </header>
 

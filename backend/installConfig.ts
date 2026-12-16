@@ -554,14 +554,17 @@ export interface CustomSessionClaims {
   sid?: string;
   authSource: "google_oauth" | "password";
   iat: number;
+  iatMs?: number;
   exp: number;
 }
 
-export function signSessionToken(claims: Omit<CustomSessionClaims, "iat" | "exp">, ttlSeconds = 12 * 3600): string {
-  const now = Math.floor(Date.now() / 1000);
+export function signSessionToken(claims: Omit<CustomSessionClaims, "iat" | "iatMs" | "exp">, ttlSeconds = 12 * 3600): string {
+  const nowMs = Date.now();
+  const now = Math.floor(nowMs / 1000);
   const fullClaims: CustomSessionClaims = {
     ...claims,
     iat: now,
+    iatMs: nowMs,
     exp: now + ttlSeconds,
   };
   const headerB64 = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");

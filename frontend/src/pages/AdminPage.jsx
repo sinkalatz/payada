@@ -1,19 +1,22 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Building2, Check, Copy, Database, Download, FileDown, KeyRound, MessageCircle, Pencil, Plus, RefreshCw, Search, Server, SlidersHorizontal, Upload } from "lucide-react";
-import { addDoc, collection, db, deleteDoc, doc, downloadSqliteBackupFile, fetchMirrorSyncStatus, fetchNeonSchemaInfo, generateExternalMigrationSql, getConfiguredBackendUrl, getCurrentSyncProgress, getInstallStatus, getNeonStatus, initializeNeonTables, onSnapshot, query, subscribeSyncProgress, switchDatabaseEngine, serverTimestamp, setDoc, testBackendConnection, testInstallConnection, unifiedSignOut, updateAdminAuthConfig, updateDoc } from "../services/dbClient";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Building2, Check, Clock, Copy, Database, Download, FileDown, KeyRound, Lock, LogOut, MessageCircle, Pencil, Plus, RefreshCw, Search, Server, ShieldCheck, SlidersHorizontal, Upload } from "lucide-react";
+import { addDoc, collection, db, deleteDoc, doc, downloadSqliteBackupFile, fetchMirrorSyncStatus, fetchNeonSchemaInfo, generateExternalMigrationSql, getConfiguredBackendUrl, getCurrentSyncProgress, getInstallStatus, getNeonStatus, initializeNeonTables, onSnapshot, query, revokeAllUserSessionsApi, revokeUserSessionApi, subscribeSyncProgress, switchDatabaseEngine, serverTimestamp, setDoc, testBackendConnection, testInstallConnection, unifiedSignOut, updateAdminAuthConfig, updateDoc } from "../services/dbClient";
 import { isFirebaseReady, parseFirebaseConfigSnippet } from "../services/firebase";
-import { ListSkeleton, Loader, Modal, Panel, DataTable, SyncProgressCard } from "../components/UiPrimitives";
+import { ListSkeleton, Loader, LoadingOverlay, Modal, Panel, DataTable, SyncProgressCard } from "../components/UiPrimitives";
 import { GitUpdateCard } from "../components/GitUpdateManager";
 import { formatByteSize, inspectBackupFile, restoreBackupBundle, runDatabaseBackup, runSystemBackup, triggerBlobDownload } from "../services/backup";
 import { downloadSchoolYearExcelTemplate, executeSchoolYearExcelMigration, inspectSchoolYearExcelMigration } from "../services/excelMigration";
 import { downloadSchoolYearSqlTemplate } from "../services/sqlMigration";
 import {
+  DEFAULT_SESSION_POLICY,
   DEFAULT_WHATSAPP_TEMPLATE,
   currentYear,
   schoolRoleOptions,
   superRoleOptions,
   currentAcademicYear,
+  normalizeSessionPolicy,
   tokenDeadline,
+  parseTimestampMs,
   formatCountdown,
   makeAccessToken,
   capitalizeEach,
@@ -250,6 +253,421 @@ export function WhatsappSettingsPanel({ profile, settings, externalError }) {
   );
 }
 
+const SESSION_POLICY_PRESETS = [
+  {
+    key: "strict",
+    label: "Strict Lab / Shared PC",
+    description: "5m idle, 1m PC lock/hidden, browser-close re-login",
+    values: {
+      idleTimeoutMinutes: 5,
+      lockTimeoutMinutes: 1,
+      sleepLockGraceSeconds: 15,
+      warningSeconds: 15,
+      maxSessionHours: 4,
+      singleDeviceOnly: true,
+      restoreLastPageOnTimeout: true,
+      logoutOnSleepDetect: true,
+      requireReauthOnBrowserClose: true,
+    },
+  },
+  {
+    key: "standard",
+    label: "Standard Office (Recommended)",
+    description: "15m idle, 2m PC lock/hidden, 12h max lifetime",
+    values: {
+      ...DEFAULT_SESSION_POLICY,
+    },
+  },
+  {
+    key: "extended",
+    label: "Extended Workday",
+    description: "45m idle, 5m PC lock/hidden, 24h max lifetime",
+    values: {
+      idleTimeoutMinutes: 45,
+      lockTimeoutMinutes: 5,
+      sleepLockGraceSeconds: 45,
+      warningSeconds: 60,
+      maxSessionHours: 24,
+      singleDeviceOnly: false,
+      restoreLastPageOnTimeout: true,
+      logoutOnSleepDetect: true,
+      requireReauthOnBrowserClose: false,
+    },
+  },
+];
+
+function formatSessionTimestamp(value) {
+  const ms = parseTimestampMs(value);
+  if (!ms) return "-";
+  return new Date(ms).toLocaleString();
+}
+
+function formatEndReasonLabel(reason) {
+  const clean = String(reason || "").trim();
+  if (!clean) return "-";
+  if (clean === "manual") return "Manual sign out";
+  if (clean === "idle_timeout") return "Idle timeout";
+  if (clean === "pc_locked") return "PC lock / sleep";
+  if (clean === "max_session_expired") return "Max session limit";
+  if (clean === "admin_revoked") return "Ended by Super Admin";
+  if (clean === "browser_closed") return "Browser closed";
+  if (clean === "session_revoked") return "Signed in elsewhere";
+  return clean;
+}
+
+export function SessionSettingsPanel({ profile, users = [], usersLoading = false, schoolById }) {
+  const [policyDraft, setPolicyDraft] = useState(() => ({ ...DEFAULT_SESSION_POLICY }));
+  const [loadingPolicy, setLoadingPolicy] = useState(true);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [policySaved, setPolicySaved] = useState("");
+  const [policyError, setPolicyError] = useState("");
+  const [revokingId, setRevokingId] = useState("");
+  const [revokingAll, setRevokingAll] = useState(false);
+  const [sessionMsg, setSessionMsg] = useState("");
+  const [sessionErr, setSessionErr] = useState("");
+
+  useEffect(() => {
+    const policyRef = doc(db, "systemSettings", "sessionPolicy");
+    return onSnapshot(
+      policyRef,
+      (snap) => {
+        if (snap.exists()) {
+          setPolicyDraft(normalizeSessionPolicy(snap.data()));
+        } else {
+          setPolicyDraft({ ...DEFAULT_SESSION_POLICY });
+        }
+        setLoadingPolicy(false);
+      },
+      (err) => {
+        setPolicyError(err?.message || "Failed to load session policy.");
+        setLoadingPolicy(false);
+      },
+    );
+  }, []);
+
+  const currentDocId = profile?.docId || profile?.uid || "";
+
+  const sortedSessionUsers = useMemo(() => {
+    return [...users].sort((a, b) => {
+      const aActive = Boolean(a.activeSessionId) ? 1 : 0;
+      const bActive = Boolean(b.activeSessionId) ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      const aSeen = parseTimestampMs(a.lastSeenAt || a.activeSessionStartedAt || a.lastLoginAt);
+      const bSeen = parseTimestampMs(b.lastSeenAt || b.activeSessionStartedAt || b.lastLoginAt);
+      return bSeen - aSeen;
+    });
+  }, [users]);
+
+  const activeSessionCount = useMemo(
+    () => sortedSessionUsers.filter((u) => Boolean(u.activeSessionId)).length,
+    [sortedSessionUsers],
+  );
+
+  async function saveSessionPolicy(event) {
+    event.preventDefault();
+    setPolicySaved("");
+    setPolicyError("");
+    const normalized = normalizeSessionPolicy(policyDraft);
+    setPolicyDraft(normalized);
+    setSavingPolicy(true);
+    try {
+      await setDoc(
+        doc(db, "systemSettings", "sessionPolicy"),
+        {
+          ...normalized,
+          updatedBy: profile?.uid || profile?.docId || "",
+          updatedByEmail: profile?.email || "",
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+      recordActivity({
+        action: "session_policy.updated",
+        actor: profile,
+        entity: "systemSettings",
+        entityId: "sessionPolicy",
+        details: normalized,
+      });
+      setPolicySaved(
+        `Session limits saved: ${normalized.idleTimeoutMinutes}m idle, ${
+          normalized.lockTimeoutMinutes === 0 ? "lock timer off" : `${normalized.lockTimeoutMinutes}m lock/hidden`
+        }, ${normalized.maxSessionHours}h max lifetime.`,
+      );
+    } catch (err) {
+      setPolicyError(err?.message || "Failed to save session policy.");
+    } finally {
+      setSavingPolicy(false);
+    }
+  }
+
+  async function handleRevokeUser(userItem) {
+    if (!userItem?.id || revokingId || revokingAll) return;
+    setSessionMsg("");
+    setSessionErr("");
+    setRevokingId(userItem.id);
+    try {
+      await revokeUserSessionApi(userItem.id);
+      recordActivity({
+        action: "session.revoked_by_admin",
+        actor: profile,
+        schoolId: userItem.schoolId || null,
+        entity: "users",
+        entityId: userItem.id,
+        details: { targetEmail: userItem.email || "" },
+      });
+      setSessionMsg(`Ended active session for ${userItem.name || userItem.email}. They will resume their last page when signing back in.`);
+    } catch (err) {
+      setSessionErr(err?.message || "Failed to end user session.");
+    } finally {
+      setRevokingId("");
+    }
+  }
+
+  async function handleRevokeAllOthers() {
+    if (revokingAll || revokingId) return;
+    setSessionMsg("");
+    setSessionErr("");
+    setRevokingAll(true);
+    try {
+      const res = await revokeAllUserSessionsApi();
+      const count = res?.revokedCount ?? res?.affectedCount ?? 0;
+      recordActivity({
+        action: "session.revoked_all_by_admin",
+        actor: profile,
+        entity: "systemSettings",
+        entityId: "sessionPolicy",
+        details: { revokedCount: count },
+      });
+      setSessionMsg(
+        `Signed out ${count} non-Super Admin account(s). Next sign-in will return them to their last working page.`,
+      );
+    } catch (err) {
+      setSessionErr(err?.message || "Failed to sign out other users.");
+    } finally {
+      setRevokingAll(false);
+    }
+  }
+
+  return (
+    <>
+      <Panel title="Session Limits & PC Lock Policy" className="full-span" style={{ position: "relative" }}>
+        <LoadingOverlay active={savingPolicy} label="Applying session policy..." sublabel="Updating security timeouts for all users" />
+        <div className="form-stack">
+          <p className="notice" style={{ margin: 0 }}>
+            Configure automatic sign-out timers for inactivity, PC/screen locking, sleep detection, and maximum session duration.
+            When a session expires automatically, users return to their exact last page after signing back in. Manual <strong>Sign out</strong> always starts fresh.
+          </p>
+
+          <div className="row-actions" style={{ flexWrap: "wrap", gap: 8 }}>
+            {SESSION_POLICY_PRESETS.map((preset) => (
+              <button
+                key={preset.key}
+                type="button"
+                className="action-button secondary-button compact-button"
+                onClick={() => {
+                  setPolicyDraft({ ...preset.values });
+                  setPolicySaved("");
+                  setPolicyError("");
+                }}
+                title={preset.description}
+                disabled={loadingPolicy || savingPolicy}
+              >
+                <ShieldCheck size={14} />
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <form onSubmit={saveSessionPolicy} className="form-stack">
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+              <label>
+                Inactivity timeout (minutes, 1–480)
+                <input
+                  type="number"
+                  min={1}
+                  max={480}
+                  required
+                  value={policyDraft.idleTimeoutMinutes}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, idleTimeoutMinutes: e.target.value })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <small style={{ color: "var(--muted)" }}>Logs out after no mouse/keyboard/touch activity.</small>
+              </label>
+
+              <label>
+                PC lock / hidden screen limit (minutes, 0 = off)
+                <input
+                  type="number"
+                  min={0}
+                  max={120}
+                  required
+                  value={policyDraft.lockTimeoutMinutes}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, lockTimeoutMinutes: e.target.value })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <small style={{ color: "var(--muted)" }}>Locks session when screen/tab is locked or hidden this long.</small>
+              </label>
+
+              <label>
+                PC sleep / lock clock-jump grace (seconds, 10–600)
+                <input
+                  type="number"
+                  min={10}
+                  max={600}
+                  required
+                  value={policyDraft.sleepLockGraceSeconds}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, sleepLockGraceSeconds: e.target.value })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <small style={{ color: "var(--muted)" }}>Triggers lock if PC clock jumps while asleep/locked.</small>
+              </label>
+
+              <label>
+                Warning countdown before logout (seconds, 0–300)
+                <input
+                  type="number"
+                  min={0}
+                  max={300}
+                  required
+                  value={policyDraft.warningSeconds}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, warningSeconds: e.target.value })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <small style={{ color: "var(--muted)" }}>Prompt lets user click &ldquo;Keep Working&rdquo; before timeout.</small>
+              </label>
+
+              <label>
+                Max session lifetime (hours, 1–168)
+                <input
+                  type="number"
+                  min={1}
+                  max={168}
+                  required
+                  value={policyDraft.maxSessionHours}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, maxSessionHours: e.target.value })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <small style={{ color: "var(--muted)" }}>Hard cap requiring fresh sign-in even if active.</small>
+              </label>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 10 }}>
+              <label className="checkbox-line">
+                <input
+                  type="checkbox"
+                  checked={Boolean(policyDraft.logoutOnSleepDetect)}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, logoutOnSleepDetect: e.target.checked })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <span>End session on PC sleep or screen lock detection</span>
+              </label>
+
+              <label className="checkbox-line">
+                <input
+                  type="checkbox"
+                  checked={Boolean(policyDraft.restoreLastPageOnTimeout)}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, restoreLastPageOnTimeout: e.target.checked })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <span>Return user to last working page after timeout/lock</span>
+              </label>
+
+              <label className="checkbox-line">
+                <input
+                  type="checkbox"
+                  checked={Boolean(policyDraft.singleDeviceOnly)}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, singleDeviceOnly: e.target.checked })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <span>Allow only one active session/device per account</span>
+              </label>
+
+              <label className="checkbox-line">
+                <input
+                  type="checkbox"
+                  checked={Boolean(policyDraft.requireReauthOnBrowserClose)}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, requireReauthOnBrowserClose: e.target.checked })}
+                  disabled={loadingPolicy || savingPolicy}
+                />
+                <span>Require fresh sign-in after browser window closes</span>
+              </label>
+            </div>
+
+            {policyError && <p className="error">{policyError}</p>}
+            {policySaved && <p className="success">{policySaved}</p>}
+
+            <div className="row-actions">
+              <button type="submit" className="primary" disabled={loadingPolicy || savingPolicy}>
+                {savingPolicy ? <Loader small /> : <Clock size={16} />}
+                {savingPolicy ? "Saving policy..." : "Save Session Limits"}
+              </button>
+            </div>
+          </form>
+        </div>
+      </Panel>
+
+      <Panel
+        title={`Active & Recent User Sessions (${activeSessionCount} active / ${sortedSessionUsers.length} users)`}
+        className="full-span"
+        actions={(
+          <button
+            type="button"
+            className="action-button danger-button compact-button"
+            disabled={revokingAll || Boolean(revokingId)}
+            onClick={handleRevokeAllOthers}
+          >
+            {revokingAll ? <Loader small /> : <Lock size={15} />}
+            {revokingAll ? "Ending sessions..." : "Sign Out All Other Users"}
+          </button>
+        )}
+      >
+        {sessionErr && <p className="error">{sessionErr}</p>}
+        {sessionMsg && <p className="success">{sessionMsg}</p>}
+        <DataTable
+          loading={usersLoading && sortedSessionUsers.length === 0}
+          loadingText="Loading active user sessions..."
+          columns={["User", "Role & School", "Session Status", "Started", "Last Activity", "Last End Reason", "Action"]}
+          items={sortedSessionUsers}
+          renderRow={(u) => {
+            const isSelf = u.id === currentDocId || u.uid === currentDocId;
+            const isActive = Boolean(u.activeSessionId);
+            const sName = schoolById?.get?.(u.schoolId)?.name || (u.role === "super_admin" ? "All schools" : "-");
+            return [
+              <div>
+                <strong>{u.name || u.username || u.email}</strong>
+                <div className="muted" style={{ fontSize: 12 }}>{u.email}</div>
+              </div>,
+              <div>
+                <span>{roleLabel(u.role || "staff")}</span>
+                <div className="muted" style={{ fontSize: 12 }}>{sName}</div>
+              </div>,
+              <span className={`status-pill ${isActive ? "status-approved" : "status-pending_token"}`}>
+                {isActive ? (isSelf ? "Active (You)" : "Active") : "Ended"}
+              </span>,
+              formatSessionTimestamp(u.activeSessionStartedAt || u.lastLoginAt),
+              formatSessionTimestamp(u.lastSeenAt || u.lastLoginAt),
+              formatEndReasonLabel(u.activeSessionEndReason),
+              isSelf ? (
+                <span className="muted" style={{ fontSize: 12 }}>Current session</span>
+              ) : (
+                <button
+                  type="button"
+                  className="action-button secondary-button compact-button"
+                  disabled={revokingAll || revokingId === u.id}
+                  onClick={() => handleRevokeUser(u)}
+                >
+                  {revokingId === u.id ? <Loader small /> : <LogOut size={14} />}
+                  {revokingId === u.id ? "Ending..." : "End Session"}
+                </button>
+              ),
+            ];
+          }}
+        />
+      </Panel>
+    </>
+  );
+}
+
 export function SchoolAccessTokensPanel({ schools, schoolId = "", schoolById, profile, isSuper, whatsappSettings }) {
   const effectiveSchoolId = isSuper ? (schoolId || "") : (profile.schoolId || "");
   const tokenFilters = effectiveSchoolId
@@ -261,6 +679,11 @@ export function SchoolAccessTokensPanel({ schools, schoolId = "", schoolById, pr
   const [tokenSchoolId, setTokenSchoolId] = useState(effectiveSchoolId);
   const [tokenRecipientPhone, setTokenRecipientPhone] = useState("");
   const [now, setNow] = useState(() => Date.now());
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState("");
+  const [generatedNotice, setGeneratedNotice] = useState("");
+  const [copiedCode, setCopiedCode] = useState("");
+  const deletingExpiredRef = useRef(new Set());
 
   useEffect(() => {
     setTokenSchoolId(effectiveSchoolId);
@@ -274,49 +697,84 @@ export function SchoolAccessTokensPanel({ schools, schoolId = "", schoolById, pr
 
   useEffect(() => {
     tokens.forEach((item) => {
-      if (item.expiresAt?.toMillis?.() && item.expiresAt.toMillis() <= Date.now()) {
-        deleteDoc(doc(db, "accessTokens", item.id));
+      const expMs = parseTimestampMs(item.expiresAt);
+      if (expMs > 0 && expMs <= Date.now() && !deletingExpiredRef.current.has(item.id)) {
+        deletingExpiredRef.current.add(item.id);
+        deleteDoc(doc(db, "accessTokens", item.id)).catch(() => {
+          deletingExpiredRef.current.delete(item.id);
+        });
       }
     });
   }, [tokens]);
 
   const activeTokens = useMemo(
-    () => tokens.filter((item) => !item.expiresAt?.toMillis?.() || item.expiresAt.toMillis() > now),
+    () => tokens.filter((item) => {
+      const expMs = parseTimestampMs(item.expiresAt);
+      return !expMs || expMs > now;
+    }),
     [tokens, now],
   );
 
   async function createToken(event) {
     event.preventDefault();
+    setFormError("");
+    setGeneratedNotice("");
+    const targetSchoolId = String(isSuper ? tokenSchoolId : (profile.schoolId || "")).trim();
+    if (!targetSchoolId) {
+      setFormError("Select a school before generating an access token.");
+      return;
+    }
     const code = makeAccessToken();
-    const targetSchoolId = isSuper ? tokenSchoolId : profile.schoolId;
     const selected = schoolById.get(targetSchoolId);
     const recipientPhone = normalizeWhatsAppNumber(tokenRecipientPhone, whatsappSettings.countryCode);
-    await setDoc(doc(db, "accessTokens", code), {
-      code,
-      schoolId: targetSchoolId,
-      schoolName: selected?.name || "",
-      status: "active",
-      expiresAt: tokenDeadline(),
-      recipientPhone,
-      createdBy: profile.uid,
-      whatsappStatus: recipientPhone && whatsappSettings.enabled ? "ready" : "not_ready",
-      createdAt: serverTimestamp(),
-    });
-    recordActivity({
-      action: "access_tokens.created",
-      actor: profile,
-      schoolId: targetSchoolId,
-      entity: "accessTokens",
-      entityId: code,
-      details: { schoolName: selected?.name || "", expiresInMinutes: 5, recipientPhoneProvided: Boolean(recipientPhone) },
-    });
-    setTokenSchoolId("");
-    setTokenRecipientPhone("");
+    setBusy(true);
+    try {
+      await setDoc(doc(db, "accessTokens", code), {
+        code,
+        schoolId: targetSchoolId,
+        schoolName: selected?.name || "",
+        status: "active",
+        expiresAt: tokenDeadline(),
+        recipientPhone,
+        createdBy: profile.uid || profile.docId || "",
+        whatsappStatus: recipientPhone && whatsappSettings.enabled ? "ready" : "not_ready",
+        createdAt: serverTimestamp(),
+      });
+      recordActivity({
+        action: "access_tokens.created",
+        actor: profile,
+        schoolId: targetSchoolId,
+        entity: "accessTokens",
+        entityId: code,
+        details: { schoolName: selected?.name || "", expiresInMinutes: 5, recipientPhoneProvided: Boolean(recipientPhone) },
+      });
+      setGeneratedNotice(`Token ${code} generated for ${selected?.name || targetSchoolId}. Share it with the new user to register or verify.`);
+      if (isSuper && !effectiveSchoolId) {
+        setTokenSchoolId("");
+      }
+      setTokenRecipientPhone("");
+    } catch (err) {
+      setFormError(err?.message || "Failed to generate access token.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyTokenCode(code) {
+    try {
+      await navigator.clipboard?.writeText(code);
+      setCopiedCode(code);
+      setTimeout(() => setCopiedCode((prev) => (prev === code ? "" : prev)), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
   }
 
   return (
-    <Panel title="School access tokens" className="full-span">
-      {tokensError && <p className="error">{tokensError}</p>}
+    <Panel title="School access tokens" className="full-span" style={{ position: "relative" }}>
+      <LoadingOverlay active={busy} label="Generating access token..." sublabel="Saving school token" />
+      {(tokensError || formError) && <p className="error">{formError || tokensError}</p>}
+      {generatedNotice && <p className="success">{generatedNotice}</p>}
       <form onSubmit={createToken} className="inline-form token-create-form">
         {isSuper ? (
           <select required value={tokenSchoolId} onChange={(e) => setTokenSchoolId(e.target.value)}>
@@ -330,7 +788,10 @@ export function SchoolAccessTokensPanel({ schools, schoolId = "", schoolById, pr
           value={tokenRecipientPhone}
           onChange={(e) => setTokenRecipientPhone(e.target.value)}
         />
-        <button className="primary"><Plus size={17} /> Generate</button>
+        <button className="primary" disabled={busy}>
+          {busy ? <Loader small /> : <Plus size={17} />}
+          {busy ? "Generating..." : "Generate"}
+        </button>
       </form>
       <DataTable
         loading={tokensLoading}
@@ -340,29 +801,41 @@ export function SchoolAccessTokensPanel({ schools, schoolId = "", schoolById, pr
           const schoolName = item.schoolName || schoolById.get(item.schoolId)?.name || "-";
           const message = buildTokenMessage(whatsappSettings.template, { token: item.code, schoolName });
           const whatsappUrl = whatsappSettings.enabled ? buildWhatsAppUrl(item.recipientPhone, message, whatsappSettings.countryCode) : "";
+          const expMs = parseTimestampMs(item.expiresAt);
           return [
             item.code,
             schoolName,
             item.recipientPhone || "-",
-            item.expiresAt?.toMillis?.() ? formatCountdown(item.expiresAt.toMillis() - now) : "05:00",
-            whatsappUrl ? (
-              <a
-                className="button-link"
-                href={whatsappUrl}
-                target="_blank"
-                rel="noreferrer"
-                onClick={() => recordActivity({
-                  action: "access_tokens.whatsapp_opened",
-                  actor: profile,
-                  schoolId: item.schoolId,
-                  entity: "accessTokens",
-                  entityId: item.code,
-                  details: { recipientPhone: item.recipientPhone || "" },
-                })}
+            expMs ? formatCountdown(expMs - now) : "05:00",
+            <div className="row-actions" style={{ gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="action-button secondary-button compact-button"
+                onClick={() => copyTokenCode(item.code)}
+                title="Copy token"
               >
-                <MessageCircle size={17} /> Send
-              </a>
-            ) : "-",
+                {copiedCode === item.code ? <Check size={15} /> : <Copy size={15} />}
+                {copiedCode === item.code ? "Copied" : "Copy"}
+              </button>
+              {whatsappUrl && (
+                <a
+                  className="button-link"
+                  href={whatsappUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={() => recordActivity({
+                    action: "access_tokens.whatsapp_opened",
+                    actor: profile,
+                    schoolId: item.schoolId,
+                    entity: "accessTokens",
+                    entityId: item.code,
+                    details: { recipientPhone: item.recipientPhone || "" },
+                  })}
+                >
+                  <MessageCircle size={17} /> Send
+                </a>
+              )}
+            </div>,
           ];
         })}
       />
@@ -2159,7 +2632,7 @@ export function Admin({
   const allowedTabs = useMemo(
     () =>
       isSuper
-        ? ["users", "approvals", "register", "tokens", "schools", "logs", "whatsapp", "migration", "backup", "database"]
+        ? ["users", "approvals", "register", "tokens", "schools", "logs", "whatsapp", "session", "migration", "backup", "database"]
         : ["users", "approvals", "register", "tokens", "schools", "logs"],
     [isSuper],
   );
@@ -2170,7 +2643,7 @@ export function Admin({
   const [userSearch, setUserSearch] = useState("");
   const scopeToSchool = Boolean(effectiveSchoolId) && (!isSuper || !showAllSchoolsData);
 
-  const needsUsers = activeTab === "users" || activeTab === "approvals" || activeTab === "register";
+  const needsUsers = activeTab === "users" || activeTab === "approvals" || activeTab === "register" || activeTab === "tokens" || activeTab === "session";
   const needsLogs = activeTab === "logs";
   const needsWhatsapp = activeTab === "tokens" || activeTab === "register" || activeTab === "whatsapp";
 
@@ -2396,14 +2869,30 @@ export function Admin({
       )}
 
       {activeTab === "tokens" && (
-        <SchoolAccessTokensPanel
-          schools={schools}
-          schoolId={scopeToSchool ? effectiveSchoolId : ""}
-          schoolById={schoolById}
-          profile={profile}
-          isSuper={isSuper}
-          whatsappSettings={whatsappSettings}
-        />
+        <>
+          <SchoolAccessTokensPanel
+            schools={schools}
+            schoolId={scopeToSchool ? effectiveSchoolId : ""}
+            schoolById={schoolById}
+            profile={profile}
+            isSuper={isSuper}
+            whatsappSettings={whatsappSettings}
+          />
+          <Panel title={`Pending staff approvals (${pendingOnboardingUsers.length})`} className="full-span">
+            {usersError && <p className="error">{usersError}</p>}
+            {usersLoading && pendingOnboardingUsers.length === 0 ? (
+              <ListSkeleton rows={3} label="Loading pending staff approvals..." />
+            ) : pendingOnboardingUsers.length === 0 ? (
+              <p className="empty-inline">No pending staff approvals right now. New users who verify a token above appear here for approval.</p>
+            ) : (
+              <div className="user-list">
+                {pendingOnboardingUsers.map((item) => (
+                  <UserApprovalRow key={item.id} user={item} schools={schools} profile={profile} isSuper={isSuper} />
+                ))}
+              </div>
+            )}
+          </Panel>
+        </>
       )}
 
       {isSuper && activeTab === "whatsapp" && (
@@ -2411,6 +2900,15 @@ export function Admin({
           profile={profile}
           settings={whatsappSettings}
           externalError={whatsappSnapshotError}
+        />
+      )}
+
+      {isSuper && activeTab === "session" && (
+        <SessionSettingsPanel
+          profile={profile}
+          users={users}
+          usersLoading={usersLoading}
+          schoolById={schoolById}
         />
       )}
 
@@ -2518,7 +3016,7 @@ export function UserApprovalRow({ user, schools, profile, isSuper }) {
   const schoolName = schools.find((school) => school.id === user.schoolId)?.name;
 
   useEffect(() => {
-    setRole(isSuper ? user.role || "staff" : "staff");
+    setRole(user.role || "staff");
     setSchoolId(isSuper ? user.schoolId || "" : profile.schoolId || "");
   }, [isSuper, profile.schoolId, user.id, user.role, user.schoolId]);
 
@@ -2543,7 +3041,7 @@ export function UserApprovalRow({ user, schools, profile, isSuper }) {
         details: { targetEmail: user.email, role, previousRole: user.role || "", previousStatus: user.status || "" },
       });
     } catch (err) {
-      setError(err.message);
+      setError(err.message || "Failed to approve user.");
     } finally {
       setBusy(false);
     }
@@ -2563,6 +3061,7 @@ export function UserApprovalRow({ user, schools, profile, isSuper }) {
           {(user.status === "approved" && schoolName) && <span>{schoolName}</span>}
         </div>
         {user.status === "pending_token" && <p className="row-note">Waiting for this user to enter a token.</p>}
+        {user.status === "token_verified" && <p className="row-note">Token verified. Ready for admin approval.</p>}
         {error && <p className="error">{error}</p>}
       </div>
       <div className="approval-controls">

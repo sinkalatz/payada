@@ -31,6 +31,7 @@ import {
   isFirebaseReady,
   onFirebaseConfigChanged,
 } from "./firebase";
+import { markLastRouteEndedBySession, resetManualSignOutLock } from "../router";
 
 export const ALL_COLLECTIONS = [
   "schools",
@@ -245,6 +246,7 @@ let installInfoCache = null;
 let installStatusPromise = null;
 
 const SESSION_ID_STORAGE_KEY = "sfm_session_id";
+const BROWSER_TAB_ACTIVE_KEY = "sfm_browser_tab_active_v1";
 const DB_CACHE_TTL_MS = 45000;
 const docSnapCache = new Map();
 const querySnapCache = new Map();
@@ -327,7 +329,30 @@ export function subscribeActiveDbWrites(callback) {
 // In-memory custom session hydrated via HttpOnly cookie (/api/auth/session) on page reload.
 let customSession = null;
 let sessionRestorePromise = null;
+let signingOutForceNull = false;
 const customAuthListeners = new Set();
+
+function markBrowserTabActive(active) {
+  if (typeof window === "undefined") return;
+  try {
+    if (active) {
+      window.sessionStorage?.setItem(BROWSER_TAB_ACTIVE_KEY, "1");
+    } else {
+      window.sessionStorage?.removeItem(BROWSER_TAB_ACTIVE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isBrowserTabMarkedActive() {
+  if (typeof window === "undefined") return true;
+  try {
+    return window.sessionStorage?.getItem(BROWSER_TAB_ACTIVE_KEY) === "1";
+  } catch {
+    return true;
+  }
+}
 
 function saveSessionIdLocally(sid) {
   if (typeof window === "undefined") return;
@@ -337,6 +362,7 @@ function saveSessionIdLocally(sid) {
       window.localStorage?.setItem("schoolFeesActiveSessionId", String(sid));
     } else {
       window.sessionStorage?.removeItem(SESSION_ID_STORAGE_KEY);
+      window.localStorage?.removeItem("schoolFeesActiveSessionId");
     }
   } catch {
     // ignore storage errors
@@ -383,10 +409,11 @@ export function isUsingCustomSession() {
   return Boolean(customSession?.token || customSession?.user?.isCustomSession);
 }
 
-function notifyUnifiedAuthListeners() {
+function notifyUnifiedAuthListeners(forceNull = false) {
+  const nextUser = forceNull ? null : getActiveAuthUser();
   for (const listener of customAuthListeners) {
     try {
-      listener(getActiveAuthUser());
+      listener(nextUser);
     } catch {
       // ignore individual listener errors
     }
@@ -416,6 +443,13 @@ function seedAuthProfileCache(user, profile) {
 
 export function setCustomAuthSession(session) {
   clearDbClientCaches();
+  if (session?.user) {
+    signingOutForceNull = false;
+    resetManualSignOutLock();
+    markBrowserTabActive(true);
+  } else {
+    markBrowserTabActive(false);
+  }
   const resolvedSid = String(session?.sessionId || session?.sid || getActiveSessionId() || "").trim();
   if (session?.sessionId || session?.sid) {
     saveSessionIdLocally(resolvedSid);
@@ -439,10 +473,13 @@ export function setCustomAuthSession(session) {
   if (customSession?.user) {
     seedAuthProfileCache(customSession.user, session?.profile);
   }
-  notifyUnifiedAuthListeners();
+  notifyUnifiedAuthListeners(!customSession?.user);
 }
 
 export async function restoreSessionFromServer({ force = false } = {}) {
+  if (!force && signingOutForceNull) {
+    return null;
+  }
   if (!force && customSession?.user) {
     return customSession.user;
   }
@@ -467,11 +504,20 @@ export async function restoreSessionFromServer({ force = false } = {}) {
       const json = await res.json().catch(() => null);
       if (!json || !json.authenticated || !json.user?.uid) {
         if (json?.sessionRevoked) {
+          markLastRouteEndedBySession(json?.reason || "session_revoked");
           saveSessionIdLocally("");
           customSession = null;
         }
         return null;
       }
+      if (json.sessionPolicy?.requireReauthOnBrowserClose && !isBrowserTabMarkedActive()) {
+        if (json.sessionPolicy?.restoreLastPageOnTimeout !== false) {
+          markLastRouteEndedBySession("browser_closed");
+        }
+        await unifiedSignOut("browser_closed");
+        return null;
+      }
+      markBrowserTabActive(true);
       const sid = String(json.sessionId || getActiveSessionId() || "").trim();
       if (sid) saveSessionIdLocally(sid);
       customSession = {
@@ -506,13 +552,26 @@ export function onUnifiedAuthStateChanged(callback) {
   let sessionBootResolved = Boolean(customSession?.user);
   let fbBootResolved = !auth || Boolean(auth?.currentUser);
 
-  const emit = () => {
+  const emit = (forcedNull = false) => {
+    if (forcedNull || signingOutForceNull) {
+      latestFbUser = null;
+      callback(null);
+      return;
+    }
     const firebasePrimary = installInfoCache?.provider === "firebase";
     const resolvedUser = customSession?.user || (firebasePrimary ? latestFbUser : null) || null;
     if (!resolvedUser && (!sessionBootResolved || (firebasePrimary && !fbBootResolved))) {
       return;
     }
     callback(resolvedUser);
+  };
+
+  const authListener = (explicitNextUser) => {
+    if (explicitNextUser === null && signingOutForceNull) {
+      emit(true);
+      return;
+    }
+    emit(false);
   };
 
   const bindFirebaseAuth = () => {
@@ -523,22 +582,26 @@ export function onUnifiedAuthStateChanged(callback) {
     if (auth) {
       latestFbUser = auth.currentUser || null;
       unsubFb = fbOnAuthStateChanged(auth, (fbUser) => {
+        if (fbUser && !signingOutForceNull) {
+          resetManualSignOutLock();
+          markBrowserTabActive(true);
+        }
         latestFbUser = fbUser;
         fbBootResolved = true;
         if (!customSession) {
-          emit();
+          emit(false);
         }
       });
     } else {
       latestFbUser = null;
       fbBootResolved = true;
       if (!customSession) {
-        emit();
+        emit(false);
       }
     }
   };
 
-  customAuthListeners.add(emit);
+  customAuthListeners.add(authListener);
   const unsubConfig = onFirebaseConfigChanged(bindFirebaseAuth);
   bindFirebaseAuth();
 
@@ -547,24 +610,25 @@ export function onUnifiedAuthStateChanged(callback) {
       .catch(() => null)
       .finally(() => {
         sessionBootResolved = true;
-        emit();
+        emit(false);
       });
   } else {
-    emit();
+    emit(false);
   }
 
   return () => {
-    customAuthListeners.delete(emit);
+    customAuthListeners.delete(authListener);
     unsubConfig();
     if (unsubFb) unsubFb();
   };
 }
 
-export async function unifiedSignOut() {
+export async function unifiedSignOut(reason = "manual") {
+  signingOutForceNull = true;
   const prevToken = customSession?.token || "";
-  const hadCustom = Boolean(customSession);
   customSession = null;
   saveSessionIdLocally("");
+  markBrowserTabActive(false);
   clearDbClientCaches();
   if (sseAbort) {
     try {
@@ -573,22 +637,10 @@ export async function unifiedSignOut() {
       // ignore
     }
   }
-  try {
-    await fetchWithTimeout(
-      resolveApiUrl("/api/auth/logout"),
-      {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "X-Requested-With": "fetch",
-          ...(prevToken ? { Authorization: `Bearer ${prevToken}` } : {}),
-        },
-      },
-      8000,
-    );
-  } catch {
-    // ignore network errors during sign-out cleanup
-  }
+
+  // Immediately transition UI state to signed-out so sign-out never hangs on slow networks.
+  notifyUnifiedAuthListeners(true);
+
   if (typeof window !== "undefined" && window.google?.accounts?.id) {
     try {
       window.google.accounts.id.disableAutoSelect();
@@ -596,21 +648,37 @@ export async function unifiedSignOut() {
       // ignore
     }
   }
-  if (auth) {
-    try {
-      await fbSignOut(auth);
-    } catch {
-      // ignore
-    }
-  }
-  if (hadCustom) {
-    for (const listener of customAuthListeners) {
-      try {
-        listener(auth?.currentUser || null);
-      } catch {
-        // ignore
-      }
-    }
+
+  const serverLogoutPromise = fetchWithTimeout(
+    resolveApiUrl("/api/auth/logout"),
+    {
+      method: "POST",
+      credentials: "include",
+      keepalive: true,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+        ...(prevToken ? { Authorization: `Bearer ${prevToken}` } : {}),
+      },
+      body: JSON.stringify({ reason: String(reason || "manual") }),
+    },
+    4000,
+  ).catch(() => null);
+
+  const firebaseLogoutPromise = auth
+    ? fbSignOut(auth).catch(() => null)
+    : Promise.resolve();
+
+  try {
+    await Promise.race([
+      Promise.allSettled([serverLogoutPromise, firebaseLogoutPromise]),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  } finally {
+    signingOutForceNull = false;
+    customSession = null;
+    saveSessionIdLocally("");
+    notifyUnifiedAuthListeners(true);
   }
 }
 
@@ -853,7 +921,8 @@ async function parseJsonApiResponse(res) {
     } else {
       emitBackendApiFailure(false);
     }
-    if (res.status === 401 && body.sessionRevoked) {
+    if (res.status === 401 && (body.sessionRevoked || customSession)) {
+      markLastRouteEndedBySession(body.sessionRevoked ? (body.reason || "session_revoked") : "session_expired");
       customSession = null;
       saveSessionIdLocally("");
       clearDbClientCaches();
@@ -1334,12 +1403,92 @@ export async function loginWithFirebaseIdToken({ idToken, password = "" }) {
   return res;
 }
 
-export async function registerWithSqlPassword({ name, username, email, password }) {
-  const res = await publicApiPost("/api/auth/password-register", { name, username, email, password });
+export async function registerWithSqlPassword({ name, username, email, password, tokenCode = "" }) {
+  const cleanCode = String(tokenCode || "").trim().toUpperCase();
+  const res = await publicApiPost("/api/auth/password-register", {
+    name,
+    username,
+    email,
+    password,
+    ...(cleanCode ? { tokenCode: cleanCode } : {}),
+  });
   if (res.token && res.user) {
     setCustomAuthSession({ token: res.token, sessionId: res.sessionId || "", user: res.user, profile: res.profile });
   }
   return res;
+}
+
+export async function verifySchoolAccessToken({ code, user, profile }) {
+  const normalized = String(code || "").trim().toUpperCase();
+  if (!normalized) {
+    throw new Error("Enter the access token provided by your administrator.");
+  }
+  const endWrite = beginTrackedDbWrite();
+  try {
+    if ((await isSqlMode()) || firebaseFailoverActive) {
+      const res = await apiFetch("/api/auth/verify-token", {
+        method: "POST",
+        body: JSON.stringify({ code: normalized }),
+      });
+      notifyCollectionSubscribers("accessTokens", { invalidate: true });
+      notifyCollectionSubscribers("users", { invalidate: true });
+      return {
+        ok: true,
+        code: normalized,
+        schoolId: res.schoolId || res.profile?.schoolId || "",
+        schoolName: res.schoolName || "",
+        profile: res.profile || null,
+      };
+    }
+
+    const tokenRef = doc(db, "accessTokens", normalized);
+    const tokenSnap = await getDoc(tokenRef);
+    if (!tokenSnap.exists() || tokenSnap.data()?.status !== "active") {
+      throw new Error("Invalid or already used token.");
+    }
+    const token = tokenSnap.data();
+    const expRaw = token.expiresAt;
+    const expMs =
+      typeof expRaw?.toMillis === "function"
+        ? expRaw.toMillis()
+        : typeof expRaw?.ms === "number"
+          ? expRaw.ms
+          : typeof expRaw?.seconds === "number"
+            ? expRaw.seconds * 1000
+            : Date.parse(expRaw || "");
+    if (Number.isFinite(expMs) && expMs > 0 && expMs <= Date.now()) {
+      throw new Error("Token has expired. Ask your admin to generate a new one.");
+    }
+
+    const activeUserId = String(user?.uid || "").trim();
+    const targetProfileDocId = String(profile?.docId || profile?.uid || activeUserId).trim();
+    const claimEmail = String(user?.email || profile?.email || "").trim();
+
+    await updateDoc(tokenRef, {
+      status: "used",
+      usedBy: activeUserId,
+      usedByEmail: claimEmail,
+      usedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, "users", targetProfileDocId), {
+      status: "token_verified",
+      schoolId: token.schoolId,
+      tokenCode: normalized,
+      tokenDeadlineAt: null,
+      tokenVerifiedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      ok: true,
+      code: normalized,
+      schoolId: token.schoolId || "",
+      schoolName: token.schoolName || "",
+      profile: null,
+    };
+  } finally {
+    endWrite();
+  }
 }
 
 export async function changeSqlPassword({ currentPassword, newPassword }) {
@@ -1366,6 +1515,44 @@ export async function updateAdminAuthConfig(payload) {
     applyCustomFirebaseConfig(null);
   }
   return res;
+}
+
+export async function revokeUserSessionApi(userId) {
+  const targetId = String(userId || "").trim();
+  if (!targetId) throw new Error("Target user ID is required.");
+  if ((await isSqlMode()) || firebaseFailoverActive) {
+    const res = await apiFetch("/api/admin/revoke-user-session", {
+      method: "POST",
+      body: JSON.stringify({ userId: targetId }),
+    });
+    notifyCollectionSubscribers("users", { invalidate: true });
+    return res;
+  }
+  await updateDoc(doc(db, "users", targetId), {
+    activeSessionId: "",
+    activeSessionEndedAt: serverTimestamp(),
+    activeSessionEndReason: "admin_revoked",
+  });
+  return { ok: true, userId: targetId };
+}
+
+export async function revokeAllUserSessionsApi() {
+  if ((await isSqlMode()) || firebaseFailoverActive) {
+    const res = await apiFetch("/api/admin/revoke-all-sessions", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    notifyCollectionSubscribers("users", { invalidate: true });
+    notifyCollectionSubscribers("systemSettings", { invalidate: true });
+    return res;
+  }
+  const nowMs = Date.now();
+  await setDoc(
+    doc(db, "systemSettings", "sessionPolicy"),
+    { sessionRevokedBeforeMs: nowMs, updatedAt: serverTimestamp() },
+    { merge: true },
+  );
+  return { ok: true, revokedAtMs: nowMs };
 }
 
 export async function switchDatabaseEngine() {

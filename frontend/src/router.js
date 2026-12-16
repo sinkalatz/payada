@@ -37,6 +37,7 @@ export const ADMIN_TAB_TO_PATH = {
   migration: "/users/manage/migration",
   backup: "/users/manage/backup",
   database: "/users/manage/database",
+  session: "/users/manage/session",
 };
 
 const PATH_TO_PAGE = Object.fromEntries(
@@ -54,6 +55,7 @@ const PATH_TO_ADMIN_TAB = {
   "/users/manage/migration": "migration",
   "/users/manage/backup": "backup",
   "/users/manage/database": "database",
+  "/users/manage/session": "session",
 };
 
 const PRE_AUTH_PATHS = new Set([
@@ -229,4 +231,143 @@ export function useAppRouter() {
     fullPath: `${route.pathname}${route.search}`,
     navigate: go,
   };
+}
+
+const LAST_ROUTE_STORAGE_KEY = "sfm_last_route_v1";
+const SESSION_ENDED_NOTICE_KEY = "sfm_session_ended_notice_v1";
+const LAST_ROUTE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+let manualSignOutInProgress = false;
+
+export function saveLastAuthenticatedRoute(rawFullPath, identity = {}) {
+  if (manualSignOutInProgress) return;
+  if (typeof window === "undefined" || !window.localStorage) return;
+  const clean = sanitizeNextPath(rawFullPath);
+  if (!clean) return;
+  const parsed = parseRoute(clean.split("?")[0], clean.includes("?") ? `?${clean.split("?")[1]}` : "");
+  if (parsed.section === "unknown" || isPreAuthPath(parsed.pathname) || parsed.pathname === "/") {
+    return;
+  }
+  try {
+    const prevRaw = window.localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
+    const prev = prevRaw ? JSON.parse(prevRaw) : null;
+    const uid = String(identity.uid || prev?.uid || "").trim();
+    const email = String(identity.email || prev?.email || "").trim().toLowerCase();
+    if (!uid && !email) return;
+    window.localStorage.setItem(
+      LAST_ROUTE_STORAGE_KEY,
+      JSON.stringify({
+        path: clean,
+        uid,
+        email,
+        endedBySession: Boolean(identity.endedBySession),
+        reason: String(identity.reason || "active"),
+        updatedAt: Date.now(),
+      }),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function markLastRouteEndedBySession(reason = "session_ended", fallbackPath = "") {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  manualSignOutInProgress = false;
+  try {
+    const raw = window.localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
+    let record = raw ? JSON.parse(raw) : null;
+    const candidatePath = sanitizeNextPath(
+      fallbackPath || `${window.location.pathname || "/"}${window.location.search || ""}`,
+    );
+    if (candidatePath) {
+      record = {
+        ...(record || {}),
+        path: candidatePath,
+      };
+    }
+    if (record?.path && (record?.uid || record?.email)) {
+      window.localStorage.setItem(
+        LAST_ROUTE_STORAGE_KEY,
+        JSON.stringify({
+          ...record,
+          endedBySession: true,
+          reason: String(reason || "session_ended"),
+          updatedAt: Date.now(),
+        }),
+      );
+    }
+    window.localStorage.setItem(
+      SESSION_ENDED_NOTICE_KEY,
+      JSON.stringify({ reason: String(reason || "session_ended"), at: Date.now() }),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearLastAuthenticatedRoute() {
+  manualSignOutInProgress = true;
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(LAST_ROUTE_STORAGE_KEY);
+    window.localStorage.removeItem(SESSION_ENDED_NOTICE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function resetManualSignOutLock() {
+  manualSignOutInProgress = false;
+}
+
+export function consumeManualSignOutFlag() {
+  const wasManual = manualSignOutInProgress;
+  manualSignOutInProgress = false;
+  return wasManual;
+}
+
+export function getSavedLastRouteForUser(identity = {}) {
+  if (typeof window === "undefined" || !window.localStorage) return "";
+  try {
+    const raw = window.localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
+    if (!raw) return "";
+    const record = JSON.parse(raw);
+    if (!record || !record.path) return "";
+    if (Date.now() - Number(record.updatedAt || 0) > LAST_ROUTE_MAX_AGE_MS) {
+      window.localStorage.removeItem(LAST_ROUTE_STORAGE_KEY);
+      return "";
+    }
+    const uid = String(identity.uid || "").trim();
+    const email = String(identity.email || "").trim().toLowerCase();
+    const uidMatches = Boolean(uid && record.uid && uid === String(record.uid).trim());
+    const emailMatches = Boolean(email && record.email && email === String(record.email).trim().toLowerCase());
+    if (!uidMatches && !emailMatches) return "";
+    return sanitizeNextPath(record.path);
+  } catch {
+    return "";
+  }
+}
+
+export function readSessionEndedNotice() {
+  if (typeof window === "undefined" || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(SESSION_ENDED_NOTICE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || Date.now() - Number(parsed.at || 0) > 24 * 60 * 60 * 1000) {
+      window.localStorage.removeItem(SESSION_ENDED_NOTICE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSessionEndedNotice() {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(SESSION_ENDED_NOTICE_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }

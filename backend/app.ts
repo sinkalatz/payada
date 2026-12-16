@@ -101,6 +101,8 @@ interface VerifiedCaller {
   emailVerified?: boolean;
   isCustomSession?: boolean;
   sid?: string;
+  iat?: number;
+  iatMs?: number;
   name?: string;
   picture?: string;
   firebase?: { sign_in_provider?: string };
@@ -113,12 +115,90 @@ interface AuthedRequest extends Request {
   authViaCookie?: boolean;
 }
 
+export interface SessionPolicyConfig {
+  idleTimeoutMinutes: number;
+  lockTimeoutMinutes: number;
+  sleepLockGraceSeconds: number;
+  warningSeconds: number;
+  maxSessionHours: number;
+  singleDeviceOnly: boolean;
+  restoreLastPageOnTimeout: boolean;
+  requireReauthOnBrowserClose: boolean;
+  logoutOnSleepDetect: boolean;
+  sessionRevokedBeforeMs: number;
+}
+
+const DEFAULT_SESSION_POLICY: SessionPolicyConfig = {
+  idleTimeoutMinutes: 15,
+  lockTimeoutMinutes: 2,
+  sleepLockGraceSeconds: 60,
+  warningSeconds: 30,
+  maxSessionHours: 12,
+  singleDeviceOnly: true,
+  restoreLastPageOnTimeout: true,
+  requireReauthOnBrowserClose: false,
+  logoutOnSleepDetect: true,
+  sessionRevokedBeforeMs: 0,
+};
+
+function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function normalizeSessionPolicy(raw: Record<string, unknown> | null | undefined): SessionPolicyConfig {
+  const src = raw && typeof raw === "object" ? raw : {};
+  return {
+    idleTimeoutMinutes: clampInt(src.idleTimeoutMinutes, DEFAULT_SESSION_POLICY.idleTimeoutMinutes, 1, 480),
+    lockTimeoutMinutes: clampInt(src.lockTimeoutMinutes, DEFAULT_SESSION_POLICY.lockTimeoutMinutes, 0, 120),
+    sleepLockGraceSeconds: clampInt(src.sleepLockGraceSeconds, DEFAULT_SESSION_POLICY.sleepLockGraceSeconds, 10, 600),
+    warningSeconds: clampInt(src.warningSeconds, DEFAULT_SESSION_POLICY.warningSeconds, 0, 300),
+    maxSessionHours: clampInt(src.maxSessionHours, DEFAULT_SESSION_POLICY.maxSessionHours, 1, 168),
+    singleDeviceOnly: src.singleDeviceOnly === undefined ? DEFAULT_SESSION_POLICY.singleDeviceOnly : Boolean(src.singleDeviceOnly),
+    restoreLastPageOnTimeout:
+      src.restoreLastPageOnTimeout === undefined ? DEFAULT_SESSION_POLICY.restoreLastPageOnTimeout : Boolean(src.restoreLastPageOnTimeout),
+    requireReauthOnBrowserClose:
+      src.requireReauthOnBrowserClose === undefined ? DEFAULT_SESSION_POLICY.requireReauthOnBrowserClose : Boolean(src.requireReauthOnBrowserClose),
+    logoutOnSleepDetect:
+      src.logoutOnSleepDetect === undefined ? DEFAULT_SESSION_POLICY.logoutOnSleepDetect : Boolean(src.logoutOnSleepDetect),
+    sessionRevokedBeforeMs: clampInt(src.sessionRevokedBeforeMs, 0, 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+
 const SESSION_COOKIE_NAME = "sfm_session";
 const PROFILE_CACHE_TTL_MS = 4000;
+const POLICY_CACHE_TTL_MS = 3000;
+let cachedSessionPolicy: { value: SessionPolicyConfig; expiresAt: number } | null = null;
 const callerProfileCache = new Map<
   string,
   { docId: string; data: Record<string, unknown>; expiresAt: number }
 >();
+
+function invalidateSessionPolicyCache() {
+  cachedSessionPolicy = null;
+}
+
+async function loadServerSessionPolicy(): Promise<SessionPolicyConfig> {
+  if (cachedSessionPolicy && cachedSessionPolicy.expiresAt > Date.now()) {
+    return cachedSessionPolicy.value;
+  }
+  if (getActiveDbProvider() === "none") {
+    return DEFAULT_SESSION_POLICY;
+  }
+  try {
+    const row = await getDocumentRow("systemSettings", "sessionPolicy");
+    const normalized = normalizeSessionPolicy(row.exists ? row.data : null);
+    cachedSessionPolicy = { value: normalized, expiresAt: Date.now() + POLICY_CACHE_TTL_MS };
+    return normalized;
+  } catch {
+    return DEFAULT_SESSION_POLICY;
+  }
+}
+
+function getSessionTtlSeconds(policy: SessionPolicyConfig): number {
+  return clampInt(policy.maxSessionHours, DEFAULT_SESSION_POLICY.maxSessionHours, 1, 168) * 3600;
+}
 
 function invalidateCallerProfileCache(uidOrDocId?: string) {
   if (!uidOrDocId) {
@@ -177,18 +257,19 @@ function setSessionCookie(req: Request, res: Response, token: string, ttlSeconds
 
 function clearSessionCookie(req: Request, res: Response): void {
   const secure = isHttpsRequest(req);
-  const parts = [
+  const baseParts = [
     `${SESSION_COOKIE_NAME}=`,
     "Path=/",
     "HttpOnly",
     "Max-Age=0",
     "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
-    secure ? "SameSite=None" : "SameSite=Lax",
   ];
   if (secure) {
-    parts.push("Secure", "Partitioned");
+    res.append("Set-Cookie", [...baseParts, "SameSite=None", "Secure", "Partitioned"].join("; "));
+    res.append("Set-Cookie", [...baseParts, "SameSite=None", "Secure"].join("; "));
+  } else {
+    res.append("Set-Cookie", [...baseParts, "SameSite=Lax"].join("; "));
   }
-  res.append("Set-Cookie", parts.join("; "));
 }
 
 function extractAuthToken(req: Request): { token: string; viaCookie: boolean } {
@@ -292,6 +373,8 @@ async function verifyIncomingToken(token: string): Promise<VerifiedCaller> {
       emailVerified: true,
       isCustomSession: true,
       sid: claims.sid,
+      iat: claims.iat,
+      iatMs: claims.iatMs,
       name: claims.name,
       picture: claims.picture,
       firebase: {
@@ -439,30 +522,87 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       req.callerProfileDocId = caller.uid;
     }
 
-    if (
-      caller.isCustomSession &&
-      caller.sid &&
-      req.callerProfile &&
-      typeof req.callerProfile.activeSessionId === "string" &&
-      req.callerProfile.activeSessionId &&
-      req.callerProfile.activeSessionId !== caller.sid
-    ) {
-      invalidateCallerProfileCache(caller.uid);
-      const fresh = await resolveCallerUserRow(caller).catch(() => null);
+    const sessionPolicy = await loadServerSessionPolicy();
+
+    if (caller.isCustomSession && (caller.iatMs || caller.iat)) {
+      const issuedAtMs = Number(caller.iatMs || Number(caller.iat || 0) * 1000);
       if (
-        fresh?.data?.activeSessionId &&
-        typeof fresh.data.activeSessionId === "string" &&
-        fresh.data.activeSessionId !== caller.sid
+        sessionPolicy.sessionRevokedBeforeMs > 0 &&
+        issuedAtMs < sessionPolicy.sessionRevokedBeforeMs &&
+        !isApprovedSuperAdmin(req.callerProfile)
       ) {
         if (viaCookie) clearSessionCookie(req, res);
         return res.status(401).json({
-          error: "Session ended because this account signed in on another browser.",
+          error: "Your session was ended by an administrator.",
           sessionRevoked: true,
+          reason: "admin_revoked",
         });
       }
-      if (fresh) {
-        req.callerProfile = fresh.data;
-        req.callerProfileDocId = fresh.docId;
+      if (
+        sessionPolicy.maxSessionHours > 0 &&
+        Date.now() - issuedAtMs > sessionPolicy.maxSessionHours * 3600 * 1000
+      ) {
+        if (viaCookie) clearSessionCookie(req, res);
+        return res.status(401).json({
+          error: "Maximum session duration expired. Sign in again to continue.",
+          sessionRevoked: true,
+          reason: "max_session_expired",
+        });
+      }
+    }
+
+    if (caller.isCustomSession && caller.sid && req.callerProfile) {
+      const profileEnded =
+        !req.callerProfile.activeSessionId &&
+        (req.callerProfile.activeSessionId === null ||
+          Boolean(req.callerProfile.activeSessionEndReason) ||
+          Boolean(req.callerProfile.activeSessionEndedAt));
+      const profileReplaced =
+        sessionPolicy.singleDeviceOnly !== false &&
+        typeof req.callerProfile.activeSessionId === "string" &&
+        Boolean(req.callerProfile.activeSessionId) &&
+        req.callerProfile.activeSessionId !== caller.sid;
+
+      if (profileEnded || profileReplaced) {
+        invalidateCallerProfileCache(caller.uid);
+        const fresh = await resolveCallerUserRow(caller).catch(() => null);
+        const freshData = fresh?.data;
+        const freshEnded =
+          freshData &&
+          !freshData.activeSessionId &&
+          (freshData.activeSessionId === null ||
+            Boolean(freshData.activeSessionEndReason) ||
+            Boolean(freshData.activeSessionEndedAt));
+        const freshReplaced =
+          sessionPolicy.singleDeviceOnly !== false &&
+          typeof freshData?.activeSessionId === "string" &&
+          Boolean(freshData.activeSessionId) &&
+          freshData.activeSessionId !== caller.sid;
+
+        if (freshEnded) {
+          if (viaCookie) clearSessionCookie(req, res);
+          const endReason = String(freshData?.activeSessionEndReason || "session_ended");
+          return res.status(401).json({
+            error:
+              endReason === "admin_revoked"
+                ? "Your session was ended by an administrator. Sign in again to continue."
+                : "Your session has ended. Sign in again to continue.",
+            sessionRevoked: true,
+            reason: endReason,
+          });
+        }
+        if (freshReplaced) {
+          if (viaCookie) clearSessionCookie(req, res);
+          return res.status(401).json({
+            error: "Session ended because this account signed in on another browser.",
+            sessionRevoked: true,
+            reason: "signed_in_elsewhere",
+          });
+        }
+        if (fresh) {
+          req.callerProfile = fresh.data;
+          req.callerProfileDocId = fresh.docId;
+        }
       }
     }
 
@@ -560,6 +700,7 @@ function filterReadableRows(
           case "systemSettings":
             return (
               id === "bootstrap" ||
+              id === "sessionPolicy" ||
               (id === "academicYears" && isApprovedStaff(profile)) ||
               ((id === "whatsapp" || id === "academicYears") && isApprovedSchoolAdmin(profile))
             );
@@ -583,7 +724,7 @@ function canReadSingleDoc(
 ): boolean {
   if (isApprovedSuperAdmin(profile)) return true;
   if (collectionName === "systemSettings") {
-    if (docId === "bootstrap") return true;
+    if (docId === "bootstrap" || docId === "sessionPolicy") return true;
     if (docId === "academicYears") return isApprovedStaff(profile) || isApprovedSchoolAdmin(profile);
     if (docId === "whatsapp") return isApprovedSchoolAdmin(profile);
     return false;
@@ -747,6 +888,8 @@ async function assertWriteAuthorized(
         throw new Error("Permission denied creating user profile.");
       }
       if (isSelfDoc && existing) {
+        const currentStatus = normalizeUserStatus(existing.status);
+        const targetStatus = "status" in payload ? normalizeUserStatus(payload.status) : currentStatus;
         const protectedImmutableSelfFields = [
           "uid",
           "email",
@@ -756,36 +899,49 @@ async function assertWriteAuthorized(
           "firebaseUid",
           "googleSub",
           "emailVerified",
-          "tokenDeadlineAt",
         ];
         for (const field of protectedImmutableSelfFields) {
           if (field in payload && payload[field] !== existing[field]) {
             throw new Error(`Permission denied modifying ${field}.`);
           }
         }
+        if ("tokenDeadlineAt" in payload && payload.tokenDeadlineAt !== existing.tokenDeadlineAt) {
+          const settingInitialDeadline =
+            currentStatus === "pending_token" && !existing.tokenDeadlineAt && Boolean(payload.tokenDeadlineAt);
+          const clearingOnTokenVerify =
+            currentStatus === "pending_token" &&
+            targetStatus === "token_verified" &&
+            (payload.tokenDeadlineAt === null || payload.tokenDeadlineAt === undefined);
+          if (!settingInitialDeadline && !clearingOnTokenVerify) {
+            throw new Error("Permission denied modifying tokenDeadlineAt.");
+          }
+        }
         const touchesRestricted =
-          ("role" in payload && payload.role !== existing.role) ||
-          ("status" in payload && payload.status !== existing.status) ||
-          ("schoolId" in payload && payload.schoolId !== existing.schoolId);
+          ("role" in payload && normalizeUserRole(payload.role) !== normalizeUserRole(existing.role)) ||
+          ("status" in payload && targetStatus !== currentStatus) ||
+          ("schoolId" in payload && String(payload.schoolId || "").trim() !== String(existing.schoolId || "").trim());
         if (!touchesRestricted) return;
+        const normalizedTokenCode = typeof payload.tokenCode === "string" ? payload.tokenCode.trim().toUpperCase() : "";
         if (
           (op === "update" || op === "merge") &&
-          existing.status === "pending_token" &&
-          payload.status === "token_verified" &&
-          (!("role" in payload) || payload.role === "staff") &&
-          typeof payload.tokenCode === "string"
+          currentStatus === "pending_token" &&
+          targetStatus === "token_verified" &&
+          (!("role" in payload) || normalizeUserRole(payload.role) === "staff") &&
+          normalizedTokenCode
         ) {
-          const tokenRow = await getDocumentRow("accessTokens", payload.tokenCode);
+          const tokenRow = await getDocumentRow("accessTokens", normalizedTokenCode);
           if (
             tokenRow.exists &&
             tokenRow.data?.status === "used" &&
             (tokenRow.data?.usedBy === uid || tokenRow.data?.usedBy === selfDocId) &&
-            payload.schoolId === tokenRow.data?.schoolId
+            String(payload.schoolId || "").trim() === String(tokenRow.data?.schoolId || "").trim()
           ) {
             return;
           }
         }
       }
+      const existingRoleNorm = normalizeUserRole(existing?.role || "staff") || "staff";
+      const targetRoleNorm = normalizeUserRole(payload.role || existing?.role || "staff") || existingRoleNorm;
       if (
         (op === "update" || op === "merge") &&
         isApprovedSchoolAdmin(profile) &&
@@ -795,10 +951,10 @@ async function assertWriteAuthorized(
         (!("uid" in payload) || payload.uid === existing.uid) &&
         (!("email" in payload) || payload.email === existing.email) &&
         (!("bootstrappedSuperAdmin" in payload) || payload.bootstrappedSuperAdmin === existing.bootstrappedSuperAdmin) &&
-        ["staff", "accountant", "head_of_school"].includes(String(existing.role || "")) &&
-        ["staff", "accountant", "head_of_school"].includes(String(payload.role || existing.role)) &&
-        existing.status === "token_verified" &&
-        payload.status === "approved"
+        ["staff", "accountant", "head_of_school"].includes(existingRoleNorm) &&
+        ["staff", "accountant", "head_of_school"].includes(targetRoleNorm) &&
+        normalizeUserStatus(existing.status) === "token_verified" &&
+        normalizeUserStatus(payload.status) === "approved"
       ) {
         return;
       }
@@ -806,15 +962,15 @@ async function assertWriteAuthorized(
     }
     case "accessTokens": {
       if (op === "delete") {
-        if (isApprovedSchoolAdmin(profile) && existing?.schoolId === profile?.schoolId) return;
+        if (isApprovedSchoolAdmin(profile) && sameSchool(profile, existing?.schoolId)) return;
         throw new Error("Permission denied deleting token.");
       }
       if (!existingRow.exists) {
         if (
           isApprovedSchoolAdmin(profile) &&
-          payload.code === docId &&
+          String(payload.code || "").trim().toUpperCase() === String(docId || "").trim().toUpperCase() &&
           payload.status === "active" &&
-          payload.schoolId === profile?.schoolId
+          sameSchool(profile, payload.schoolId)
         ) {
           return;
         }
@@ -823,8 +979,8 @@ async function assertWriteAuthorized(
       if (
         isApprovedSchoolAdmin(profile) &&
         existing &&
-        existing.schoolId === profile?.schoolId &&
-        (!("schoolId" in payload) || payload.schoolId === existing.schoolId)
+        sameSchool(profile, existing.schoolId) &&
+        (!("schoolId" in payload) || sameSchool(profile, payload.schoolId))
       ) {
         return;
       }
@@ -833,8 +989,8 @@ async function assertWriteAuthorized(
         existing?.status === "active" &&
         payload.status === "used" &&
         (payload.usedBy === uid || payload.usedBy === selfDocId) &&
-        (!("schoolId" in payload) || payload.schoolId === existing.schoolId) &&
-        (!("code" in payload) || payload.code === existing.code)
+        (!("schoolId" in payload) || String(payload.schoolId || "").trim() === String(existing.schoolId || "").trim()) &&
+        (!("code" in payload) || String(payload.code || "").trim().toUpperCase() === String(existing.code || docId).trim().toUpperCase())
       ) {
         const expMs = parseAnyTimestampMs(existing.expiresAt);
         if (expMs > 0 && Date.now() > expMs) {
@@ -1190,7 +1346,12 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
 
   const authPostRateLimiter = rateLimitMiddleware("auth", 30, 5 * 60 * 1000);
   app.use("/api/auth/", (req: Request, res: Response, next: NextFunction) => {
-    if (req.method === "GET" && req.path === "/session") return next();
+    if (
+      (req.method === "GET" && (req.path === "/session" || req.path === "/session-policy")) ||
+      (req.method === "POST" && req.path === "/logout")
+    ) {
+      return next();
+    }
     return authPostRateLimiter(req, res, next);
   });
   app.use("/api/install/test-connection", rateLimitMiddleware("install-test", 30, 5 * 60 * 1000));
@@ -2051,6 +2212,8 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       const verified = await verifyGoogleCredential(credential, clientId);
 
       const sid = makeServerSessionId();
+      const sessionPolicy = await loadServerSessionPolicy();
+      const sessionTtlSec = getSessionTtlSeconds(sessionPolicy);
       if (!isSqlMode()) {
         const token = signSessionToken({
           uid: verified.uid,
@@ -2059,9 +2222,9 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
           picture: verified.picture,
           sid,
           authSource: "google_oauth",
-        });
-        setSessionCookie(req, res, token);
-        return res.json({ token, sessionId: sid, user: verified });
+        }, sessionTtlSec);
+        setSessionCookie(req, res, token, sessionTtlSec);
+        return res.json({ token, sessionId: sid, user: verified, sessionPolicy });
       }
 
       await ensureNeonSchema();
@@ -2167,12 +2330,13 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         picture: String(finalProfile.photoURL || verified.picture || ""),
         sid,
         authSource: "google_oauth",
-      });
-      setSessionCookie(req, res, token);
+      }, sessionTtlSec);
+      setSessionCookie(req, res, token, sessionTtlSec);
 
       return res.json({
         token,
         sessionId: sid,
+        sessionPolicy,
         user: {
           uid: targetUid,
           email: verified.email,
@@ -2216,6 +2380,8 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         return res.status(401).json({ error: "The email or password you entered is incorrect." });
       }
 
+      const sessionPolicy = await loadServerSessionPolicy();
+      const sessionTtlSec = getSessionTtlSeconds(sessionPolicy);
       const sid = makeServerSessionId();
       const nowMs = Date.now();
       const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
@@ -2223,6 +2389,8 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         lastLoginAt: nowObj,
         lastSeenAt: nowObj,
         activeSessionId: sid,
+        activeSessionStartedAt: nowObj,
+        activeSessionEndReason: null,
       };
       if (userRow.data?.status === "pending_token" && !userRow.data?.tokenDeadlineAt) {
         const deadlineMs = nowMs + 5 * 60 * 1000;
@@ -2239,12 +2407,13 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         name: String(updated.name || email.split("@")[0]),
         sid,
         authSource: "password",
-      });
-      setSessionCookie(req, res, token);
+      }, sessionTtlSec);
+      setSessionCookie(req, res, token, sessionTtlSec);
 
       return res.json({
         token,
         sessionId: sid,
+        sessionPolicy,
         user: {
           uid: userRow.id,
           email,
@@ -2279,6 +2448,8 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       const displayName = String(decoded.name || email.split("@")[0] || "User");
       const picture = String(decoded.picture || "");
       const sid = makeServerSessionId();
+      const sessionPolicy = await loadServerSessionPolicy();
+      const sessionTtlSec = getSessionTtlSeconds(sessionPolicy);
 
       if (!isSqlMode()) {
         const token = signSessionToken({
@@ -2288,11 +2459,12 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
           picture,
           sid,
           authSource: signInProvider === "google.com" ? "google_oauth" : "password",
-        });
-        setSessionCookie(req, res, token);
+        }, sessionTtlSec);
+        setSessionCookie(req, res, token, sessionTtlSec);
         return res.json({
           token,
           sessionId: sid,
+          sessionPolicy,
           user: {
             uid: decoded.uid,
             email,
@@ -2351,6 +2523,8 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
               selectedYear: new Date().getFullYear(),
               authProvider: signInProvider === "google.com" ? "google" : "password",
               activeSessionId: sid,
+              activeSessionStartedAt: nowObj,
+              activeSessionEndReason: null,
               lastSeenAt: nowObj,
               ...(rawPassword.length >= 6 ? { passwordHash: hashPassword(rawPassword) } : {}),
               createdAt: nowObj,
@@ -2365,6 +2539,8 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         const updatePayload: Record<string, unknown> = {
           firebaseUid: decoded.uid,
           activeSessionId: sid,
+          activeSessionStartedAt: nowObj,
+          activeSessionEndReason: null,
           lastSeenAt: nowObj,
           lastLoginAt: nowObj,
         };
@@ -2394,12 +2570,13 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         picture: String(finalProfile.photoURL || picture),
         sid,
         authSource: signInProvider === "google.com" ? "google_oauth" : "password",
-      });
-      setSessionCookie(req, res, token);
+      }, sessionTtlSec);
+      setSessionCookie(req, res, token, sessionTtlSec);
 
       return res.json({
         token,
         sessionId: sid,
+        sessionPolicy,
         user: {
           uid: targetUid,
           email,
@@ -2425,6 +2602,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       const password = String(req.body?.password || "");
       const name = String(req.body?.name || "").trim();
       const username = String(req.body?.username || "").trim();
+      const tokenCode = String(req.body?.tokenCode || "").trim().toUpperCase();
       if (!email || !email.includes("@")) {
         return res.status(400).json({ error: "Enter a valid email address." });
       }
@@ -2440,6 +2618,25 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         return res.status(409).json({ error: "An account with this email already exists. Please sign in instead." });
       }
 
+      let verifiedTokenSchoolId = "";
+      if (tokenCode) {
+        if (!checkRateLimit(`register-token:${clientIpKey(req)}`, 25, 5 * 60 * 1000)) {
+          return res.status(429).json({ error: "Too many access token attempts. Please wait a few minutes." });
+        }
+        const tokenRow = await getDocumentRow("accessTokens", tokenCode);
+        if (!tokenRow.exists || tokenRow.data?.status !== "active") {
+          return res.status(400).json({ error: "Invalid or already used access token." });
+        }
+        const expMs = parseAnyTimestampMs(tokenRow.data?.expiresAt);
+        if (expMs > 0 && Date.now() > expMs) {
+          return res.status(400).json({ error: "Access token has expired. Ask your admin to generate a new one." });
+        }
+        verifiedTokenSchoolId = String(tokenRow.data?.schoolId || "").trim();
+        if (!verifiedTokenSchoolId) {
+          return res.status(400).json({ error: "This access token is not assigned to a valid school." });
+        }
+      }
+
       const uid = `usr_${crypto.randomBytes(10).toString("hex")}`;
       const sid = makeServerSessionId();
       const nowMs = Date.now();
@@ -2447,8 +2644,31 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
       const deadlineObj = { __type: "timestamp", iso: new Date(deadlineMs).toISOString(), ms: deadlineMs };
 
-      const created = await runInSqlTransaction((tx) =>
-        upsertDocumentWithTx(
+      const sessionPolicy = await loadServerSessionPolicy();
+      const sessionTtlSec = getSessionTtlSeconds(sessionPolicy);
+
+      const created = await runInSqlTransaction(async (tx) => {
+        if (tokenCode) {
+          const freshToken = await getDocumentRow("accessTokens", tokenCode);
+          if (!freshToken.exists || freshToken.data?.status !== "active") {
+            throw new Error("Invalid or already used access token.");
+          }
+          await upsertDocumentWithTx(
+            tx,
+            "accessTokens",
+            tokenCode,
+            {
+              status: "used",
+              usedBy: uid,
+              usedByEmail: email,
+              usedAt: nowObj,
+              updatedAt: nowObj,
+            },
+            "merge",
+          );
+        }
+
+        return upsertDocumentWithTx(
           tx,
           "users",
           uid,
@@ -2459,22 +2679,24 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
             email,
             photoURL: "",
             role: "staff",
-            status: "pending_token",
-            schoolId: null,
+            status: tokenCode ? "token_verified" : "pending_token",
+            schoolId: tokenCode ? verifiedTokenSchoolId : null,
+            ...(tokenCode ? { tokenCode, tokenVerifiedAt: nowObj, tokenDeadlineAt: null } : { tokenDeadlineAt: deadlineObj }),
             selectedYear: new Date().getFullYear(),
-            tokenDeadlineAt: deadlineObj,
             passwordHash: hashPassword(password),
             authProvider: "password",
             activeSessionId: sid,
+            activeSessionStartedAt: nowObj,
+            activeSessionEndReason: null,
             lastSeenAt: nowObj,
             createdAt: nowObj,
             lastLoginAt: nowObj,
           },
           "set",
-        ),
-      );
+        );
+      });
       invalidateCallerProfileCache();
-      broadcastCollectionUpdates(["users"]);
+      broadcastCollectionUpdates(tokenCode ? ["users", "accessTokens"] : ["users"]);
 
       const token = signSessionToken({
         uid,
@@ -2482,12 +2704,13 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         name: String(created.name || ""),
         sid,
         authSource: "password",
-      });
-      setSessionCookie(req, res, token);
+      }, sessionTtlSec);
+      setSessionCookie(req, res, token, sessionTtlSec);
 
       return res.json({
         token,
         sessionId: sid,
+        sessionPolicy,
         user: {
           uid,
           email,
@@ -2497,10 +2720,129 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         },
         profile: sanitizeUserDoc(created),
       });
-    } catch (err) {
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Registration failed.";
+      if (message.includes("access token")) {
+        return res.status(400).json({ error: message });
+      }
       console.error("SQL password register error:", err);
       return res.status(500).json({ error: "Registration failed." });
     }
+  });
+
+  app.post("/api/auth/verify-token", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isSqlMode() && !isPrimaryFailoverActive()) {
+      return res.status(400).json({ error: "Use Firestore token verification when Firebase mode is active." });
+    }
+    try {
+      await ensureNeonSchema();
+      const caller = req.authUser!;
+      if (!checkRateLimit(`token-verify:${caller.uid}`, 25, 5 * 60 * 1000)) {
+        return res.status(429).json({ error: "Too many access token attempts. Please wait a few minutes." });
+      }
+      const normalizedCode = String(req.body?.code || "").trim().toUpperCase();
+      if (!normalizedCode) {
+        return res.status(400).json({ error: "Enter the access token provided by your administrator." });
+      }
+
+      const resolved = await resolveCallerUserRow(caller);
+      const userDocId = resolved?.docId || req.callerProfileDocId || caller.uid;
+      const userData = resolved?.data || req.callerProfile;
+      if (!userData) {
+        return res.status(404).json({ error: "User profile not found." });
+      }
+      const currentStatus = normalizeUserStatus(userData.status);
+      if (currentStatus === "approved") {
+        return res.status(400).json({ error: "Your account is already approved." });
+      }
+      if (currentStatus === "token_verified") {
+        return res.json({
+          ok: true,
+          alreadyVerified: true,
+          code: String(userData.tokenCode || normalizedCode),
+          schoolId: String(userData.schoolId || ""),
+          profile: sanitizeUserDoc(userData),
+        });
+      }
+      if (currentStatus !== "pending_token") {
+        return res.status(400).json({ error: "Your account status cannot verify a token right now." });
+      }
+
+      const tokenRow = await getDocumentRow("accessTokens", normalizedCode);
+      if (!tokenRow.exists || tokenRow.data?.status !== "active") {
+        return res.status(400).json({ error: "Invalid or already used token." });
+      }
+      const expMs = parseAnyTimestampMs(tokenRow.data?.expiresAt);
+      if (expMs > 0 && Date.now() > expMs) {
+        return res.status(400).json({ error: "Token has expired. Ask your admin to generate a new one." });
+      }
+      const schoolId = String(tokenRow.data?.schoolId || "").trim();
+      if (!schoolId) {
+        return res.status(400).json({ error: "This token is missing a valid school assignment." });
+      }
+
+      const nowMs = Date.now();
+      const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
+      const callerEmail = String(caller.email || userData.email || "").trim().toLowerCase();
+
+      const updatedUser = await runInSqlTransaction(async (tx) => {
+        const freshToken = await getDocumentRow("accessTokens", normalizedCode);
+        if (!freshToken.exists || freshToken.data?.status !== "active") {
+          throw new Error("Invalid or already used token.");
+        }
+        await upsertDocumentWithTx(
+          tx,
+          "accessTokens",
+          normalizedCode,
+          {
+            status: "used",
+            usedBy: userDocId,
+            usedByEmail: callerEmail,
+            usedAt: nowObj,
+            updatedAt: nowObj,
+          },
+          "merge",
+        );
+        return upsertDocumentWithTx(
+          tx,
+          "users",
+          userDocId,
+          {
+            status: "token_verified",
+            role: normalizeUserRole(userData.role || "staff") || "staff",
+            schoolId,
+            tokenCode: normalizedCode,
+            tokenDeadlineAt: null,
+            tokenVerifiedAt: nowObj,
+            updatedAt: nowObj,
+          },
+          "merge",
+        );
+      });
+
+      invalidateCallerProfileCache();
+      broadcastCollectionUpdates(["accessTokens", "users"]);
+
+      return res.json({
+        ok: true,
+        code: normalizedCode,
+        schoolId,
+        schoolName: String(tokenRow.data?.schoolName || ""),
+        profile: sanitizeUserDoc(updatedUser),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to verify access token.";
+      if (message.includes("token")) {
+        return res.status(400).json({ error: message });
+      }
+      console.error("SQL verify token error:", err);
+      return res.status(500).json({ error: "Failed to verify access token." });
+    }
+  });
+
+  app.get("/api/auth/session-policy", requireAuth, async (_req: AuthedRequest, res: Response) => {
+    const policy = await loadServerSessionPolicy();
+    return res.json({ policy });
   });
 
   app.get("/api/auth/session", async (req: Request, res: Response) => {
@@ -2510,32 +2852,74 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
     }
     try {
       const caller = await verifyIncomingToken(token);
+      const sessionPolicy = await loadServerSessionPolicy();
       if (isSqlMode()) {
         const resolved = await resolveCallerUserRow(caller);
         const profile = resolved?.data || null;
-        if (
-          caller.isCustomSession &&
-          caller.sid &&
-          profile &&
-          typeof profile.activeSessionId === "string" &&
-          profile.activeSessionId &&
-          profile.activeSessionId !== caller.sid
-        ) {
-          invalidateCallerProfileCache(caller.uid);
-          clearSessionCookie(req, res);
-          return res.json({
-            authenticated: false,
-            sessionRevoked: true,
-            reason: "signed_in_elsewhere",
-            user: null,
-            profile: null,
-          });
+        if (caller.isCustomSession && (caller.iatMs || caller.iat)) {
+          const issuedAtMs = Number(caller.iatMs || Number(caller.iat || 0) * 1000);
+          if (
+            sessionPolicy.sessionRevokedBeforeMs > 0 &&
+            issuedAtMs < sessionPolicy.sessionRevokedBeforeMs &&
+            !isApprovedSuperAdmin(profile)
+          ) {
+            invalidateCallerProfileCache(caller.uid);
+            clearSessionCookie(req, res);
+            return res.json({
+              authenticated: false,
+              sessionRevoked: true,
+              reason: "admin_revoked",
+              user: null,
+              profile: null,
+            });
+          }
+          if (
+            sessionPolicy.maxSessionHours > 0 &&
+            Date.now() - issuedAtMs > sessionPolicy.maxSessionHours * 3600 * 1000
+          ) {
+            invalidateCallerProfileCache(caller.uid);
+            clearSessionCookie(req, res);
+            return res.json({
+              authenticated: false,
+              sessionRevoked: true,
+              reason: "max_session_expired",
+              user: null,
+              profile: null,
+            });
+          }
+        }
+        if (caller.isCustomSession && caller.sid && profile) {
+          const profileEnded =
+            !profile.activeSessionId &&
+            (profile.activeSessionId === null ||
+              Boolean(profile.activeSessionEndReason) ||
+              Boolean(profile.activeSessionEndedAt));
+          const profileReplaced =
+            sessionPolicy.singleDeviceOnly !== false &&
+            typeof profile.activeSessionId === "string" &&
+            Boolean(profile.activeSessionId) &&
+            profile.activeSessionId !== caller.sid;
+
+          if (profileEnded || profileReplaced) {
+            invalidateCallerProfileCache(caller.uid);
+            clearSessionCookie(req, res);
+            return res.json({
+              authenticated: false,
+              sessionRevoked: true,
+              reason: profileEnded
+                ? String(profile.activeSessionEndReason || "session_ended")
+                : "signed_in_elsewhere",
+              user: null,
+              profile: null,
+            });
+          }
         }
         const effectiveUid = resolved?.docId || caller.uid;
         return res.json({
           authenticated: true,
           token: token.startsWith("sfm.") ? token : undefined,
           sessionId: caller.sid || "",
+          sessionPolicy,
           user: {
             uid: effectiveUid,
             email: caller.email || String(profile?.email || ""),
@@ -2550,6 +2934,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         authenticated: true,
         token: token.startsWith("sfm.") ? token : undefined,
         sessionId: caller.sid || "",
+        sessionPolicy,
         user: {
           uid: caller.uid,
           email: caller.email || "",
@@ -2570,6 +2955,19 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
     if (viaCookie && !isCookieCsrfAllowed(req)) {
       return res.status(403).json({ error: "Forbidden: cross-site request rejected." });
     }
+    const rawReason = String(req.body?.reason || "manual").trim().toLowerCase();
+    const allowedReasons = new Set([
+      "manual",
+      "idle_timeout",
+      "pc_locked",
+      "max_session_expired",
+      "browser_closed",
+      "session_revoked",
+      "admin_revoked",
+    ]);
+    const reason = allowedReasons.has(rawReason) ? rawReason : "manual";
+    const nowMs = Date.now();
+    const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
     try {
       if (token && isSqlMode()) {
         const caller = await verifyIncomingToken(token).catch(() => null);
@@ -2581,16 +2979,27 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
             (!caller.sid || !resolved.data.activeSessionId || resolved.data.activeSessionId === caller.sid)
           ) {
             await runInSqlTransaction((tx) =>
-              upsertDocumentWithTx(tx, "users", docId, { activeSessionId: null }, "merge"),
+              upsertDocumentWithTx(
+                tx,
+                "users",
+                docId,
+                {
+                  activeSessionId: null,
+                  activeSessionEndedAt: nowObj,
+                  activeSessionEndReason: reason,
+                },
+                "merge",
+              ),
             ).catch(() => {});
           }
           invalidateCallerProfileCache(caller.uid);
+          broadcastCollectionUpdates(["users"]);
         }
       }
     } finally {
       clearSessionCookie(req, res);
     }
-    return res.json({ ok: true });
+    return res.json({ ok: true, reason });
   });
 
   app.post("/api/auth/change-password", requireAuth, async (req: AuthedRequest, res: Response) => {
@@ -2898,6 +3307,12 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         clientIpKey(req),
       );
 
+      if (collectionName === "systemSettings" && docId === "sessionPolicy" && op !== "delete") {
+        const cleanPolicy = normalizeSessionPolicy(payload);
+        Object.assign(payload, cleanPolicy);
+        invalidateSessionPolicyCache();
+      }
+
       const fastRes = await runFastSqlWriteBatch([
         {
           op: op as FastWriteOpInput["op"],
@@ -2909,6 +3324,9 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       const saved = fastRes.results[0]?.data ?? null;
       if (collectionName === "users") {
         invalidateCallerProfileCache();
+      }
+      if (collectionName === "systemSettings") {
+        invalidateSessionPolicyCache();
       }
 
       broadcastCollectionUpdates([collectionName]);
@@ -3587,6 +4005,100 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Failed to pull updates from Git.";
       return res.status(400).json({ error: message });
+    }
+  });
+
+  app.post("/api/admin/revoke-user-session", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    if (!isSqlMode() && !isPrimaryFailoverActive()) {
+      return res.status(400).json({ error: "Use Firestore user update when Firebase mode is active." });
+    }
+    try {
+      await ensureNeonSchema();
+      const targetUserId = String(req.body?.userId || "").trim();
+      if (!targetUserId) {
+        return res.status(400).json({ error: "Target userId is required." });
+      }
+      const existingTarget = await getDocumentRow("users", targetUserId);
+      if (!existingTarget) {
+        return res.status(404).json({ error: "Target user account not found." });
+      }
+      const nowMs = Date.now();
+      const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
+      await runInSqlTransaction((tx) =>
+        upsertDocumentWithTx(
+          tx,
+          "users",
+          targetUserId,
+          {
+            activeSessionId: null,
+            activeSessionEndedAt: nowObj,
+            activeSessionEndReason: "admin_revoked",
+          },
+          "merge",
+        ),
+      );
+      invalidateCallerProfileCache();
+      broadcastCollectionUpdates(["users"]);
+      return res.json({ ok: true, userId: targetUserId });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to end user session.";
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/admin/revoke-all-sessions", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    if (!isSqlMode() && !isPrimaryFailoverActive()) {
+      return res.status(400).json({ error: "Use Firestore sessionPolicy update when Firebase mode is active." });
+    }
+    try {
+      await ensureNeonSchema();
+      const nowMs = Date.now();
+      const nowObj = { __type: "timestamp", iso: new Date(nowMs).toISOString(), ms: nowMs };
+      const callerId = String(req.callerProfileDocId || req.authUser?.uid || "");
+      const allUsers = await queryCollectionRows("users", []);
+      const targets = allUsers.filter(
+        (u) => u.id !== callerId && normalizeUserRole(u.data?.role) !== "super_admin" && u.data?.activeSessionId,
+      );
+      const currentPolicy = await loadServerSessionPolicy();
+      await runInSqlTransaction(async (tx) => {
+        await upsertDocumentWithTx(
+          tx,
+          "systemSettings",
+          "sessionPolicy",
+          {
+            ...currentPolicy,
+            sessionRevokedBeforeMs: nowMs,
+            updatedAt: nowObj,
+          },
+          "merge",
+        );
+        for (const u of targets) {
+          await upsertDocumentWithTx(
+            tx,
+            "users",
+            u.id,
+            {
+              activeSessionId: null,
+              activeSessionEndedAt: nowObj,
+              activeSessionEndReason: "admin_revoked",
+            },
+            "merge",
+          );
+        }
+      });
+      invalidateCallerProfileCache();
+      invalidateSessionPolicyCache();
+      broadcastCollectionUpdates(["users", "systemSettings"]);
+      return res.json({ ok: true, revokedCount: targets.length, revokedAtMs: nowMs });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to end all user sessions.";
+      return res.status(500).json({ error: message });
     }
   });
 
