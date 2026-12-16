@@ -479,6 +479,61 @@ async function resolveCallerUserRow(
   return null;
 }
 
+function decodeFirestoreScalar(val: Record<string, unknown> | undefined): unknown {
+  if (!val || typeof val !== "object") return undefined;
+  if (typeof val.stringValue === "string") return val.stringValue;
+  if (typeof val.booleanValue === "boolean") return val.booleanValue;
+  if (typeof val.integerValue === "string" || typeof val.integerValue === "number") return Number(val.integerValue);
+  if (typeof val.doubleValue === "number") return val.doubleValue;
+  if ("nullValue" in val) return null;
+  if (typeof val.timestampValue === "string") return val.timestampValue;
+  return undefined;
+}
+
+async function resolveFirestoreCallerProfile(
+  caller: VerifiedCaller,
+  firebaseIdToken: string,
+): Promise<{ docId: string; data: Record<string, unknown> } | null> {
+  if (caller.isCustomSession || !firebaseIdToken) return null;
+  const cfg = loadRuntimeInstallConfig();
+  const projectId = String(cfg.firebaseConfig?.projectId || process.env.FIREBASE_PROJECT_ID || "").trim();
+  if (cfg.provider !== "firebase" || !projectId) return null;
+
+  const cached = callerProfileCache.get(`fs:${caller.uid}`);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { docId: cached.docId, data: cached.data };
+  }
+
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents/users/${encodeURIComponent(caller.uid)}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${firebaseIdToken}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json().catch(() => null)) as {
+      fields?: Record<string, Record<string, unknown>>;
+    } | null;
+    if (!json?.fields) return null;
+
+    const data: Record<string, unknown> = { uid: caller.uid };
+    for (const key of ["uid", "email", "name", "username", "role", "status", "schoolId", "selectedYear"]) {
+      const parsed = decodeFirestoreScalar(json.fields[key]);
+      if (parsed !== undefined) {
+        data[key] = parsed;
+      }
+    }
+    callerProfileCache.set(`fs:${caller.uid}`, {
+      docId: caller.uid,
+      data,
+      expiresAt: Date.now() + PROFILE_CACHE_TTL_MS,
+    });
+    return { docId: caller.uid, data };
+  } catch {
+    return null;
+  }
+}
+
 function isCookieCsrfAllowed(req: Request): boolean {
   const method = req.method.toUpperCase();
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
@@ -513,7 +568,10 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     req.authUser = caller;
     req.authViaCookie = viaCookie;
     try {
-      const resolved = await resolveCallerUserRow(caller);
+      let resolved = await resolveCallerUserRow(caller);
+      if (!resolved && !caller.isCustomSession) {
+        resolved = await resolveFirestoreCallerProfile(caller, token);
+      }
       req.callerProfile = resolved ? resolved.data : null;
       req.callerProfileDocId = resolved ? resolved.docId : caller.uid;
     } catch (err) {

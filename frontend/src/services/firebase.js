@@ -68,6 +68,9 @@ export function onFirebaseConfigChanged(listener) {
 
 export function applyCustomFirebaseConfig(config) {
   if (!config || !config.apiKey || !config.projectId || !config.authDomain) {
+    if (!auth && !db && !currentFirebaseConfig) {
+      return { auth: null, db: null };
+    }
     auth = null;
     db = null;
     currentFirebaseConfig = null;
@@ -80,6 +83,19 @@ export function applyCustomFirebaseConfig(config) {
       messagingSenderId: String(config.messagingSenderId || "").trim(),
       appId: String(config.appId || "").trim(),
     };
+    const isSameConfig =
+      auth &&
+      db &&
+      currentFirebaseConfig &&
+      currentFirebaseConfig.apiKey === cleanConfig.apiKey &&
+      currentFirebaseConfig.authDomain === cleanConfig.authDomain &&
+      currentFirebaseConfig.projectId === cleanConfig.projectId &&
+      currentFirebaseConfig.storageBucket === cleanConfig.storageBucket &&
+      currentFirebaseConfig.messagingSenderId === cleanConfig.messagingSenderId &&
+      currentFirebaseConfig.appId === cleanConfig.appId;
+    if (isSameConfig) {
+      return { auth, db };
+    }
     const appName = `cfg_${cleanConfig.projectId}_${cleanConfig.apiKey.slice(-6)}`;
     const existing = getApps().find((a) => a.name === appName);
     const targetApp = existing || initializeApp(cleanConfig, appName);

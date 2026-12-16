@@ -246,6 +246,7 @@ let installInfoCache = null;
 let installStatusPromise = null;
 
 const SESSION_ID_STORAGE_KEY = "sfm_session_id";
+const CUSTOM_SESSION_TOKEN_KEY = "sfm_custom_token_v1";
 const BROWSER_TAB_ACTIVE_KEY = "sfm_browser_tab_active_v1";
 const DB_CACHE_TTL_MS = 45000;
 const docSnapCache = new Map();
@@ -354,6 +355,29 @@ function isBrowserTabMarkedActive() {
   }
 }
 
+function saveCustomTokenLocally(token) {
+  if (typeof window === "undefined") return;
+  try {
+    const clean = String(token || "").trim();
+    if (clean) {
+      window.sessionStorage?.setItem(CUSTOM_SESSION_TOKEN_KEY, clean);
+    } else {
+      window.sessionStorage?.removeItem(CUSTOM_SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getStoredCustomToken() {
+  if (signingOutForceNull || typeof window === "undefined") return "";
+  try {
+    return String(window.sessionStorage?.getItem(CUSTOM_SESSION_TOKEN_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 function saveSessionIdLocally(sid) {
   if (typeof window === "undefined") return;
   try {
@@ -451,14 +475,16 @@ export function setCustomAuthSession(session) {
     markBrowserTabActive(false);
   }
   const resolvedSid = String(session?.sessionId || session?.sid || getActiveSessionId() || "").trim();
+  const resolvedToken = String(session?.token || "").trim();
   if (session?.sessionId || session?.sid) {
     saveSessionIdLocally(resolvedSid);
   } else if (!session) {
     saveSessionIdLocally("");
   }
+  saveCustomTokenLocally(session?.user ? resolvedToken : "");
   customSession = session
     ? {
-        token: session.token || "",
+        token: resolvedToken,
         sessionId: resolvedSid,
         user: {
           uid: session.user.uid,
@@ -480,7 +506,7 @@ export async function restoreSessionFromServer({ force = false } = {}) {
   if (!force && signingOutForceNull) {
     return null;
   }
-  if (!force && customSession?.user) {
+  if (!force && customSession?.user && customSession?.token) {
     return customSession.user;
   }
   if (!force && sessionRestorePromise) {
@@ -490,24 +516,35 @@ export async function restoreSessionFromServer({ force = false } = {}) {
     try {
       await loadRuntimeBackendConfig(false);
       await getInstallStatus(false).catch(() => null);
+      const storedToken = getStoredCustomToken();
+      const headers = { "X-Requested-With": "fetch" };
+      if (storedToken) {
+        headers.Authorization = `Bearer ${storedToken}`;
+      }
       const res = await fetchWithTimeout(
         resolveApiUrl("/api/auth/session"),
         {
           method: "GET",
           credentials: "include",
           cache: "no-store",
-          headers: { "X-Requested-With": "fetch" },
+          headers,
         },
         12000,
       );
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (res.status === 401) {
+          saveCustomTokenLocally("");
+        }
+        return null;
+      }
       const json = await res.json().catch(() => null);
       if (!json || !json.authenticated || !json.user?.uid) {
         if (json?.sessionRevoked) {
           markLastRouteEndedBySession(json?.reason || "session_revoked");
           saveSessionIdLocally("");
-          customSession = null;
         }
+        saveCustomTokenLocally("");
+        customSession = null;
         return null;
       }
       if (json.sessionPolicy?.requireReauthOnBrowserClose && !isBrowserTabMarkedActive()) {
@@ -520,8 +557,10 @@ export async function restoreSessionFromServer({ force = false } = {}) {
       markBrowserTabActive(true);
       const sid = String(json.sessionId || getActiveSessionId() || "").trim();
       if (sid) saveSessionIdLocally(sid);
+      const resolvedToken = String(json.token || storedToken || "").trim();
+      saveCustomTokenLocally(resolvedToken);
       customSession = {
-        token: json.token || "",
+        token: resolvedToken,
         sessionId: sid,
         user: {
           uid: json.user.uid,
@@ -624,9 +663,10 @@ export function onUnifiedAuthStateChanged(callback) {
 }
 
 export async function unifiedSignOut(reason = "manual") {
+  const prevToken = customSession?.token || getStoredCustomToken() || "";
   signingOutForceNull = true;
-  const prevToken = customSession?.token || "";
   customSession = null;
+  saveCustomTokenLocally("");
   saveSessionIdLocally("");
   markBrowserTabActive(false);
   clearDbClientCaches();
@@ -677,6 +717,7 @@ export async function unifiedSignOut(reason = "manual") {
   } finally {
     signingOutForceNull = false;
     customSession = null;
+    saveCustomTokenLocally("");
     saveSessionIdLocally("");
     notifyUnifiedAuthListeners(true);
   }
@@ -924,6 +965,7 @@ async function parseJsonApiResponse(res) {
     if (res.status === 401 && (body.sessionRevoked || customSession)) {
       markLastRouteEndedBySession(body.sessionRevoked ? (body.reason || "session_revoked") : "session_expired");
       customSession = null;
+      saveCustomTokenLocally("");
       saveSessionIdLocally("");
       clearDbClientCaches();
       notifyUnifiedAuthListeners();
@@ -932,7 +974,12 @@ async function parseJsonApiResponse(res) {
       res.status === 404
         ? "Backend API endpoint was not found (404). Ensure the standalone backend/ server is up to date and running."
         : `Request failed (${res.status})`;
-    const err = new Error(body.error || fallbackMsg);
+    const rawError = String(body.error || "").trim();
+    const friendlyError =
+      res.status === 401 && /missing auth token/i.test(rawError)
+        ? "Your session token was not attached or expired. Refresh the page or sign out and sign in again, then retry."
+        : rawError || fallbackMsg;
+    const err = new Error(friendlyError);
     err.status = res.status;
     err.sessionRevoked = Boolean(body.sessionRevoked);
     throw err;
@@ -1271,38 +1318,98 @@ function assertFirebaseDbReady() {
   }
 }
 
-async function getIdToken() {
+async function getIdToken({ forceRefresh = false } = {}) {
   if (customSession?.token) {
     return customSession.token;
   }
-  const user = auth?.currentUser;
-  if (user) {
-    return user.getIdToken();
+  const storedCustomToken = getStoredCustomToken();
+  if (storedCustomToken) {
+    return storedCustomToken;
+  }
+  if (!auth && !customSession) {
+    await getInstallStatus(false).catch(() => null);
+  }
+  if (auth) {
+    if (typeof auth.authStateReady === "function") {
+      await auth.authStateReady().catch(() => {});
+    }
+    const fbUser = auth.currentUser;
+    if (fbUser) {
+      try {
+        const tok = await fbUser.getIdToken(forceRefresh);
+        if (tok) return tok;
+      } catch {
+        if (!forceRefresh) {
+          const refreshed = await fbUser.getIdToken(true).catch(() => "");
+          if (refreshed) return refreshed;
+        }
+      }
+    }
   }
   if (customSession?.user) {
+    await restoreSessionFromServer({ force: true }).catch(() => null);
+    if (customSession?.token) {
+      return customSession.token;
+    }
+    const afterRestoreToken = getStoredCustomToken();
+    if (afterRestoreToken) {
+      return afterRestoreToken;
+    }
     return "";
   }
-  throw new Error("Authentication required.");
+  throw new Error("Your session is not active. Please sign out and sign in again.");
 }
 
 export async function fetchWithAuth(url, options = {}, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
-  const token = await getIdToken().catch(() => "");
-  const headers = {
-    "X-Requested-With": "fetch",
-    ...(options.headers || {}),
-  };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  let token = "";
+  let tokenErr = null;
+  try {
+    token = await getIdToken();
+  } catch (err) {
+    tokenErr = err;
   }
-  return fetchWithTimeout(
-    resolveApiUrl(url),
+  if (!token && !customSession?.user) {
+    await restoreSessionFromServer({ force: true }).catch(() => null);
+    token = customSession?.token || getStoredCustomToken() || "";
+  }
+  if (!token && !customSession?.user && tokenErr) {
+    throw tokenErr;
+  }
+  const buildHeaders = (bearer) => {
+    const headers = {
+      "X-Requested-With": "fetch",
+      ...(options.headers || {}),
+    };
+    if (bearer) {
+      headers.Authorization = `Bearer ${bearer}`;
+    }
+    return headers;
+  };
+  const resolvedUrl = resolveApiUrl(url);
+  const res = await fetchWithTimeout(
+    resolvedUrl,
     {
       ...options,
       credentials: "include",
-      headers,
+      headers: buildHeaders(token),
     },
     timeoutMs,
   );
+  if (res.status === 401 && auth?.currentUser && !signingOutForceNull) {
+    const freshFbToken = await auth.currentUser.getIdToken(true).catch(() => "");
+    if (freshFbToken && freshFbToken !== token) {
+      return fetchWithTimeout(
+        resolvedUrl,
+        {
+          ...options,
+          credentials: "include",
+          headers: buildHeaders(freshFbToken),
+        },
+        timeoutMs,
+      );
+    }
+  }
+  return res;
 }
 
 async function apiFetch(url, options = {}, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
@@ -3308,14 +3415,7 @@ export async function triggerDatabaseSync({ onProgress } = {}) {
 }
 
 export async function downloadSqliteBackupFile() {
-  const token = await getIdToken().catch(() => "");
-  const headers = { "X-Requested-With": "fetch" };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(resolveApiUrl("/api/admin/download-sqlite-backup"), {
-    method: "GET",
-    credentials: "include",
-    headers,
-  });
+  const res = await fetchWithAuth("/api/admin/download-sqlite-backup", { method: "GET" }, 60000);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error || `Failed to download SQLite backup (${res.status}).`);

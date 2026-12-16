@@ -838,8 +838,16 @@ async function executePullGitUpdates(): Promise<GitPullResult> {
   const hasFrontendWorkspace = fs.existsSync(path.join(gitRoot, "frontend", "package.json"));
   if (hasFrontendWorkspace && (frontendChanged || packageChanged || hasBuiltDist || !hasHead)) {
     await runNpm(gitRoot, ["--prefix", "frontend", "run", "build"], 180000);
+    const builtFrontendDist = path.join(gitRoot, "frontend", "dist");
+    const backendDistDir = path.join(gitRoot, "backend", "dist");
+    if (fs.existsSync(builtFrontendDist) && fs.existsSync(path.join(gitRoot, "backend"))) {
+      fs.rmSync(backendDistDir, { recursive: true, force: true });
+      fs.cpSync(builtFrontendDist, backendDistDir, { recursive: true, force: true });
+      steps.push("Rebuilt frontend/dist and synced copy to backend/dist/");
+    } else {
+      steps.push("Rebuilt frontend dist/ bundle with updated files");
+    }
     rebuiltFrontend = true;
-    steps.push("Rebuilt frontend dist/ bundle with updated files");
   }
 
   const updated = Boolean(
