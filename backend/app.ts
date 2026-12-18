@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
@@ -10,6 +12,7 @@ import {
   buildSqlConnectionUrl,
   getPublicInstallInfo,
   hashPassword,
+  isLocalHostName,
   loadRuntimeInstallConfig,
   normalizeDbProvider,
   saveRuntimeInstallConfig,
@@ -19,6 +22,7 @@ import {
   verifyPassword,
   verifySessionToken,
   type BackupDbTarget,
+  type BulkSmsConfig,
   type DbProvider,
   type FirebaseWebConfig,
 } from "./installConfig.ts";
@@ -95,6 +99,77 @@ function getFirebaseAdminAuth(projectId?: string) {
   return getAdminAuth(app);
 }
 
+function isPrivateOrReservedIp(ipRaw: string): boolean {
+  const ip = String(ipRaw || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!ip) return true;
+  if (ip.startsWith("::ffff:")) {
+    return isPrivateOrReservedIp(ip.slice(7));
+  }
+  const v4Match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4Match) {
+    const [a, b, c, d] = v4Match.slice(1).map(Number);
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === "::" || ip === "::1") return true;
+    if (ip.startsWith("fc") || ip.startsWith("fd")) return true;
+    if (ip.startsWith("fe8") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb")) return true;
+    if (ip.startsWith("ff")) return true;
+    return false;
+  }
+  return true;
+}
+
+export async function assertSafeBulkSmsEndpointUrl(rawUrl: string): Promise<URL> {
+  const cleaned = String(rawUrl || "").trim();
+  if (!cleaned) {
+    throw new Error("Bulk SMS API endpoint URL is required.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error("Invalid Bulk SMS endpoint URL format.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("Bulk SMS endpoint URL must use HTTPS.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Bulk SMS endpoint URL must not include embedded credentials.");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || isLocalHostName(host) || host.endsWith(".internal") || host.endsWith(".localhost")) {
+    throw new Error("Local or internal Bulk SMS endpoint hostnames are not allowed.");
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error("Private or reserved IP addresses are not allowed for Bulk SMS endpoint.");
+    }
+    return parsed;
+  }
+  try {
+    const resolved = await dns.lookup(host, { all: true });
+    if (Array.isArray(resolved) && resolved.some((entry) => isPrivateOrReservedIp(entry.address))) {
+      throw new Error("Bulk SMS endpoint resolves to a private or restricted IP address.");
+    }
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message.includes("private or restricted IP")) {
+      throw err;
+    }
+  }
+  return parsed;
+}
+
 interface VerifiedCaller {
   uid: string;
   email?: string;
@@ -117,6 +192,7 @@ interface AuthedRequest extends Request {
 
 export interface SessionPolicyConfig {
   idleTimeoutMinutes: number;
+  countdownMinutes: number;
   lockTimeoutMinutes: number;
   sleepLockGraceSeconds: number;
   warningSeconds: number;
@@ -130,9 +206,10 @@ export interface SessionPolicyConfig {
 
 const DEFAULT_SESSION_POLICY: SessionPolicyConfig = {
   idleTimeoutMinutes: 15,
+  countdownMinutes: 3,
   lockTimeoutMinutes: 2,
   sleepLockGraceSeconds: 60,
-  warningSeconds: 30,
+  warningSeconds: 180,
   maxSessionHours: 12,
   singleDeviceOnly: true,
   restoreLastPageOnTimeout: true,
@@ -149,11 +226,18 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
 
 function normalizeSessionPolicy(raw: Record<string, unknown> | null | undefined): SessionPolicyConfig {
   const src = raw && typeof raw === "object" ? raw : {};
+  const legacyWarningSec = src.warningSeconds !== undefined ? Number(src.warningSeconds) : undefined;
+  const derivedCountdown =
+    legacyWarningSec !== undefined && Number.isFinite(legacyWarningSec)
+      ? (legacyWarningSec <= 0 ? 0 : Math.max(1, Math.min(60, Math.round(legacyWarningSec / 60))))
+      : DEFAULT_SESSION_POLICY.countdownMinutes;
+  const countdownMinutes = clampInt(src.countdownMinutes, derivedCountdown, 0, 60);
   return {
     idleTimeoutMinutes: clampInt(src.idleTimeoutMinutes, DEFAULT_SESSION_POLICY.idleTimeoutMinutes, 1, 480),
+    countdownMinutes,
     lockTimeoutMinutes: clampInt(src.lockTimeoutMinutes, DEFAULT_SESSION_POLICY.lockTimeoutMinutes, 0, 120),
     sleepLockGraceSeconds: clampInt(src.sleepLockGraceSeconds, DEFAULT_SESSION_POLICY.sleepLockGraceSeconds, 10, 600),
-    warningSeconds: clampInt(src.warningSeconds, DEFAULT_SESSION_POLICY.warningSeconds, 0, 300),
+    warningSeconds: clampInt(src.warningSeconds, countdownMinutes * 60, 0, 3600),
     maxSessionHours: clampInt(src.maxSessionHours, DEFAULT_SESSION_POLICY.maxSessionHours, 1, 168),
     singleDeviceOnly: src.singleDeviceOnly === undefined ? DEFAULT_SESSION_POLICY.singleDeviceOnly : Boolean(src.singleDeviceOnly),
     restoreLastPageOnTimeout:
@@ -567,6 +651,7 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     const caller = await verifyIncomingToken(token);
     req.authUser = caller;
     req.authViaCookie = viaCookie;
+    let profileLookupFailed = false;
     try {
       let resolved = await resolveCallerUserRow(caller);
       if (!resolved && !caller.isCustomSession) {
@@ -576,6 +661,7 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       req.callerProfileDocId = resolved ? resolved.docId : caller.uid;
     } catch (err) {
       console.error("Failed resolving caller profile:", err);
+      profileLookupFailed = true;
       req.callerProfile = null;
       req.callerProfileDocId = caller.uid;
     }
@@ -662,6 +748,16 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
           req.callerProfileDocId = fresh.docId;
         }
       }
+    }
+
+    if (!profileLookupFailed && isSqlMode() && caller.isCustomSession && caller.sid && !req.callerProfile) {
+      invalidateCallerProfileCache(caller.uid);
+      if (viaCookie) clearSessionCookie(req, res);
+      return res.status(401).json({
+        error: "Your user account is no longer active.",
+        sessionRevoked: true,
+        reason: "account_deleted",
+      });
     }
 
     return next();
@@ -896,6 +992,12 @@ async function assertWriteAuthorized(
     if (authUser.email) payload.actorEmail = authUser.email;
     if (clientIp) payload.ipAddress = clientIp;
     payload.createdAt = { __type: "serverTimestamp" };
+  }
+
+  if (collectionName === "users" && op === "delete" && (docId === uid || docId === selfDocId)) {
+    if (isApprovedSuperAdmin(profile)) {
+      throw new Error("Permission denied: Super Admin cannot delete their own account.");
+    }
   }
 
   if (isApprovedSuperAdmin(profile)) {
@@ -2286,13 +2388,20 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       }
 
       await ensureNeonSchema();
-      const allUsers = await queryCollectionRows("users", []);
+      const [directRow, emailMatches] = await Promise.all([
+        getDocumentRow("users", verified.uid),
+        queryCollectionRows("users", [{ field: "email", op: "==", value: verified.email }]),
+      ]);
       let targetUid = verified.uid;
-      let existingUser = allUsers.find((u) => u.id === verified.uid);
-      if (!existingUser) {
-        existingUser = allUsers.find(
-          (u) => String(u.data?.email || "").toLowerCase() === verified.email,
-        );
+      let existingUser: { id: string; data: Record<string, unknown> } | undefined =
+        directRow.exists && directRow.data ? { id: directRow.id, data: directRow.data } : undefined;
+      if (!existingUser && emailMatches.length > 0) {
+        emailMatches.sort((a, b) => {
+          const aRank = (a.data?.role === "super_admin" ? 0 : 2) + (a.data?.status === "approved" ? 0 : 1);
+          const bRank = (b.data?.role === "super_admin" ? 0 : 2) + (b.data?.status === "approved" ? 0 : 1);
+          return aRank - bRank;
+        });
+        existingUser = emailMatches[0];
         if (existingUser) targetUid = existingUser.id;
       }
 
@@ -2306,8 +2415,11 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
 
       if (!existingUser) {
         isNewRegistration = true;
-        const bootstrapRow = await getDocumentRow("systemSettings", "bootstrap");
-        const isFirst = !bootstrapRow.exists && allUsers.length === 0;
+        const [bootstrapRow, existingUserCount] = await Promise.all([
+          getDocumentRow("systemSettings", "bootstrap"),
+          countCollectionRows("users"),
+        ]);
+        const isFirst = !bootstrapRow.exists && existingUserCount === 0;
         isFirstBootstrap = isFirst;
         finalProfile = await runInSqlTransaction(async (tx) => {
           const created = await upsertDocumentWithTx(
@@ -2376,7 +2488,10 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         );
       }
 
-      invalidateCallerProfileCache();
+      invalidateCallerProfileCache(targetUid);
+      if (targetUid !== verified.uid) {
+        invalidateCallerProfileCache(verified.uid);
+      }
       if (isNewRegistration) {
         broadcastCollectionUpdates(isFirstBootstrap ? ["users", "systemSettings"] : ["users"]);
       }
@@ -2457,7 +2572,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       const updated = await runInSqlTransaction((tx) =>
         upsertDocumentWithTx(tx, "users", userRow.id, updatePatch, "merge"),
       );
-      invalidateCallerProfileCache();
+      invalidateCallerProfileCache(userRow.id);
 
       const token = signSessionToken({
         uid: userRow.id,
@@ -2534,22 +2649,25 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       }
 
       await ensureNeonSchema();
-      const allUsers = await queryCollectionRows("users", []);
-      const emailMatches = allUsers
-        .filter((u) => String(u.data?.email || "").trim().toLowerCase() === email)
-        .sort((a, b) => {
-          const aScore =
-            (a.data?.role === "super_admin" ? 0 : 10) +
-            (a.data?.status === "approved" ? 0 : 5) +
-            (a.id === decoded.uid ? 0 : 1);
-          const bScore =
-            (b.data?.role === "super_admin" ? 0 : 10) +
-            (b.data?.status === "approved" ? 0 : 5) +
-            (b.id === decoded.uid ? 0 : 1);
-          return aScore - bScore;
-        });
+      const [directRow, rawEmailMatches] = await Promise.all([
+        getDocumentRow("users", decoded.uid),
+        queryCollectionRows("users", [{ field: "email", op: "==", value: email }]),
+      ]);
+      const emailMatches = [...rawEmailMatches].sort((a, b) => {
+        const aScore =
+          (a.data?.role === "super_admin" ? 0 : 10) +
+          (a.data?.status === "approved" ? 0 : 5) +
+          (a.id === decoded.uid ? 0 : 1);
+        const bScore =
+          (b.data?.role === "super_admin" ? 0 : 10) +
+          (b.data?.status === "approved" ? 0 : 5) +
+          (b.id === decoded.uid ? 0 : 1);
+        return aScore - bScore;
+      });
 
-      const existingUser = emailMatches[0] || allUsers.find((u) => u.id === decoded.uid) || null;
+      const existingUser =
+        emailMatches[0] ||
+        (directRow.exists && directRow.data ? { id: directRow.id, data: directRow.data } : null);
       const targetUid = existingUser ? existingUser.id : decoded.uid;
 
       const nowMs = Date.now();
@@ -2616,7 +2734,10 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         );
       }
 
-      invalidateCallerProfileCache();
+      invalidateCallerProfileCache(targetUid);
+      if (targetUid !== decoded.uid) {
+        invalidateCallerProfileCache(decoded.uid);
+      }
       if (isNewRegistration) {
         broadcastCollectionUpdates(["users"]);
       }
@@ -2878,7 +2999,7 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
         );
       });
 
-      invalidateCallerProfileCache();
+      invalidateCallerProfileCache(userDocId);
       broadcastCollectionUpdates(["accessTokens", "users"]);
 
       return res.json({
@@ -2945,6 +3066,17 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
               profile: null,
             });
           }
+        }
+        if (caller.isCustomSession && caller.sid && !profile) {
+          invalidateCallerProfileCache(caller.uid);
+          clearSessionCookie(req, res);
+          return res.json({
+            authenticated: false,
+            sessionRevoked: true,
+            reason: "account_deleted",
+            user: null,
+            profile: null,
+          });
         }
         if (caller.isCustomSession && caller.sid && profile) {
           const profileEnded =
@@ -3381,13 +3513,23 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
       ]);
       const saved = fastRes.results[0]?.data ?? null;
       if (collectionName === "users") {
-        invalidateCallerProfileCache();
+        invalidateCallerProfileCache(docId);
       }
       if (collectionName === "systemSettings") {
         invalidateSessionPolicyCache();
       }
 
-      broadcastCollectionUpdates([collectionName]);
+      const payloadKeys = Object.keys(payload);
+      const isQuietUserPresenceWrite =
+        collectionName === "users" &&
+        (op === "merge" || op === "update") &&
+        payloadKeys.length > 0 &&
+        payloadKeys.every((k) =>
+          ["lastSeenAt", "lastLoginAt", "activeSessionStartedAt", "updatedAt"].includes(k),
+        );
+      if (!isQuietUserPresenceWrite) {
+        broadcastCollectionUpdates([collectionName]);
+      }
       return res.json({
         id: docId,
         data: collectionName === "users" ? sanitizeUserDoc(saved) : saved,
@@ -4098,12 +4240,289 @@ export function createBackendApp(options: BackendAppOptions = {}): Express {
           "merge",
         ),
       );
-      invalidateCallerProfileCache();
+      invalidateCallerProfileCache(targetUserId);
       broadcastCollectionUpdates(["users"]);
       return res.json({ ok: true, userId: targetUserId });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Failed to end user session.";
       return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/admin/delete-user", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const targetUserId = String(req.body?.userId || "").trim();
+      if (!targetUserId) {
+        return res.status(400).json({ error: "Target userId is required." });
+      }
+      const callerSelfIds = new Set(
+        [req.authUser?.uid, req.callerProfileDocId, req.callerProfile?.uid]
+          .map((v) => String(v || "").trim())
+          .filter(Boolean),
+      );
+      if (callerSelfIds.has(targetUserId)) {
+        return res.status(403).json({ error: "Super Admin cannot delete their own account." });
+      }
+
+      if (isSqlMode() || isPrimaryFailoverActive()) {
+        await ensureNeonSchema();
+        const existing = await getDocumentRow("users", targetUserId);
+        if (!existing.exists) {
+          return res.status(404).json({ error: "User account not found." });
+        }
+        await runInSqlTransaction((tx) => deleteDocumentWithTx(tx, "users", targetUserId));
+        invalidateCallerProfileCache(targetUserId);
+        broadcastCollectionUpdates(["users"]);
+        return res.json({ ok: true, deletedUserId: targetUserId, mode: "sql" });
+      }
+
+      return res.json({ ok: true, deletedUserId: targetUserId, mode: "firebase_client" });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to delete user account.";
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  const DEFAULT_BULK_SMS_ENDPOINT = "https://bulksms.oasistech.co.tz/v1/sms";
+  const DEFAULT_BULK_SMS_TEMPLATE =
+    "Hello Parent/Guardian of {student_name}, your child owes school fees for {fee_breakdown}. Total balance across all fees is {total_amount}. For further information, please visit the school for a solution.";
+
+  function maskSecretValue(secret: string): string {
+    const clean = String(secret || "").trim();
+    if (!clean) return "";
+    if (clean.length <= 8) return "••••••••";
+    return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+  }
+
+  function toPublicBulkSmsConfig(raw: BulkSmsConfig | null | undefined) {
+    const endpointUrl = String(raw?.endpointUrl || DEFAULT_BULK_SMS_ENDPOINT).trim() || DEFAULT_BULK_SMS_ENDPOINT;
+    const senderId = String(raw?.senderId || "").trim();
+    const messageTemplate = String(raw?.messageTemplate || DEFAULT_BULK_SMS_TEMPLATE).trim() || DEFAULT_BULK_SMS_TEMPLATE;
+    const useIdempotencyKey = raw?.useIdempotencyKey !== false;
+    const apiKey = String(raw?.apiKey || "").trim();
+    return {
+      endpointUrl,
+      senderId,
+      messageTemplate,
+      useIdempotencyKey,
+      hasApiKey: Boolean(apiKey),
+      apiKeyMasked: maskSecretValue(apiKey),
+      updatedAt: raw?.updatedAt || "",
+    };
+  }
+
+  app.get("/api/admin/bulksms/config", requireAuth, (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    const cfg = loadRuntimeInstallConfig();
+    return res.json({
+      ok: true,
+      config: toPublicBulkSmsConfig(cfg.bulkSmsConfig),
+    });
+  });
+
+  app.post("/api/admin/bulksms/config", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const cfg = loadRuntimeInstallConfig();
+      const existing = cfg.bulkSmsConfig;
+      const endpointUrlInput = String(req.body?.endpointUrl || existing?.endpointUrl || DEFAULT_BULK_SMS_ENDPOINT).trim();
+      const parsedUrl = await assertSafeBulkSmsEndpointUrl(endpointUrlInput);
+
+      const senderId = String(req.body?.senderId ?? existing?.senderId ?? "").trim();
+      if (!senderId || senderId.length > 32) {
+        return res.status(400).json({ error: "Sender ID is required (1 to 32 characters)." });
+      }
+
+      const rawIncomingKey = String(req.body?.apiKey ?? "").trim();
+      const existingKey = String(existing?.apiKey || "").trim();
+      const isMaskedPlaceholder =
+        !rawIncomingKey ||
+        rawIncomingKey === "••••••••" ||
+        rawIncomingKey.includes("••••") ||
+        (existingKey && rawIncomingKey === maskSecretValue(existingKey));
+      const resolvedApiKey = isMaskedPlaceholder ? existingKey : rawIncomingKey;
+      if (!resolvedApiKey) {
+        return res.status(400).json({ error: "Bulk SMS API Key is required." });
+      }
+      if (resolvedApiKey === "YOUR_API_KEY" || senderId === "YOUR_SENDER_ID") {
+        return res.status(400).json({ error: "Replace placeholder YOUR_API_KEY and YOUR_SENDER_ID with your real credentials." });
+      }
+
+      const messageTemplate = String(req.body?.messageTemplate ?? existing?.messageTemplate ?? DEFAULT_BULK_SMS_TEMPLATE).trim();
+      if (!messageTemplate || messageTemplate.length > 1000) {
+        return res.status(400).json({ error: "Message template must be between 1 and 1000 characters." });
+      }
+
+      const useIdempotencyKey =
+        req.body?.useIdempotencyKey !== undefined
+          ? Boolean(req.body.useIdempotencyKey)
+          : existing?.useIdempotencyKey !== false;
+
+      const nextBulkSms: BulkSmsConfig = {
+        endpointUrl: parsedUrl.toString(),
+        apiKey: resolvedApiKey,
+        senderId,
+        messageTemplate,
+        useIdempotencyKey,
+        updatedAt: new Date().toISOString(),
+      };
+      const savedCfg = saveRuntimeInstallConfig({
+        ...cfg,
+        bulkSmsConfig: nextBulkSms,
+      });
+      return res.json({
+        ok: true,
+        config: toPublicBulkSmsConfig(savedCfg.bulkSmsConfig),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to save Bulk SMS settings.";
+      return res.status(400).json({ error: message });
+    }
+  });
+
+  app.post("/api/admin/bulksms/send", requireAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isAuthorizedSuperAdminRequest(req)) {
+      return res.status(403).json({ error: "Super Admin access required." });
+    }
+    try {
+      const cfg = loadRuntimeInstallConfig();
+      const smsCfg = cfg.bulkSmsConfig;
+      if (!smsCfg?.endpointUrl || !smsCfg?.apiKey || !smsCfg?.senderId) {
+        return res.status(400).json({
+          error: "Bulk SMS settings are incomplete. Save API URL, API Key, and Sender ID first.",
+        });
+      }
+      const parsedUrl = await assertSafeBulkSmsEndpointUrl(smsCfg.endpointUrl);
+
+      const rawRecipients = Array.isArray(req.body?.recipients) ? req.body.recipients : [];
+      if (rawRecipients.length === 0) {
+        return res.status(400).json({ error: "Select at least one student with a valid phone number." });
+      }
+      if (rawRecipients.length > 300) {
+        return res.status(400).json({ error: "Maximum 300 SMS recipients per batch." });
+      }
+
+      const cleanedRecipients: Array<{
+        studentId: string;
+        studentName: string;
+        phone: string;
+        message: string;
+      }> = [];
+
+      for (const entry of rawRecipients) {
+        if (!entry || typeof entry !== "object") continue;
+        const item = entry as Record<string, unknown>;
+        const phoneDigits = String(item.phone || "").replace(/\D/g, "");
+        const message = String(item.message || "").trim();
+        if (phoneDigits.length < 9 || phoneDigits.length > 15 || !message) continue;
+        cleanedRecipients.push({
+          studentId: String(item.studentId || ""),
+          studentName: String(item.studentName || ""),
+          phone: phoneDigits,
+          message: message.slice(0, 1000),
+        });
+      }
+
+      if (cleanedRecipients.length === 0) {
+        return res.status(400).json({ error: "No valid recipient phone number and message found." });
+      }
+
+      const results: Array<{
+        studentId: string;
+        studentName: string;
+        phone: string;
+        ok: boolean;
+        status: number;
+        error?: string;
+      }> = new Array(cleanedRecipients.length);
+
+      let cursor = 0;
+      const workerCount = Math.min(5, cleanedRecipients.length);
+      const runWorker = async () => {
+        while (true) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= cleanedRecipients.length) return;
+          const item = cleanedRecipients[idx];
+          const headers: Record<string, string> = {
+            Authorization: `Bearer ${smsCfg.apiKey}`,
+            "Content-Type": "application/json",
+          };
+          if (smsCfg.useIdempotencyKey !== false) {
+            headers["Idempotency-Key"] = crypto.randomUUID();
+          }
+          try {
+            const upstream = await fetch(parsedUrl.toString(), {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                to: [item.phone],
+                sender: smsCfg.senderId,
+                message: item.message,
+              }),
+              redirect: "error",
+              signal: AbortSignal.timeout(15000),
+            });
+            const bodyText = await upstream.text().catch(() => "");
+            let parsedBody: Record<string, unknown> | null = null;
+            try {
+              parsedBody = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : null;
+            } catch {
+              parsedBody = null;
+            }
+            if (!upstream.ok) {
+              const errMsg = String(parsedBody?.message || parsedBody?.error || `HTTP ${upstream.status}`);
+              results[idx] = {
+                studentId: item.studentId,
+                studentName: item.studentName,
+                phone: item.phone,
+                ok: false,
+                status: upstream.status,
+                error: errMsg,
+              };
+            } else {
+              results[idx] = {
+                studentId: item.studentId,
+                studentName: item.studentName,
+                phone: item.phone,
+                ok: true,
+                status: upstream.status,
+              };
+            }
+          } catch (sendErr: unknown) {
+            results[idx] = {
+              studentId: item.studentId,
+              studentName: item.studentName,
+              phone: item.phone,
+              ok: false,
+              status: 0,
+              error: sendErr instanceof Error ? sendErr.message : "Network request failed.",
+            };
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      const sentCount = results.filter((r) => r?.ok).length;
+      const failedCount = results.length - sentCount;
+
+      return res.json({
+        ok: true,
+        total: results.length,
+        sentCount,
+        failedCount,
+        results,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to send Bulk SMS.";
+      return res.status(400).json({ error: message });
     }
   });
 

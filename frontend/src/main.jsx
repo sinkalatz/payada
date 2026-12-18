@@ -26,6 +26,7 @@ import {
   ReceiptText,
   RefreshCw,
   Route,
+  Send,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -76,6 +77,7 @@ import {
   copySchoolSetupBetweenYears,
   currentAcademicYear,
   currentYear,
+  formatCountdown,
   getLocalActiveModule,
   getLocalSessionStartedAt,
   logoutUser,
@@ -149,7 +151,7 @@ function SectionLoadingFallback() {
   return <PageLoadingSkeleton />;
 }
 
-const SUPER_ONLY_ADMIN_TABS = new Set(["whatsapp", "session", "migration", "backup", "database"]);
+const SUPER_ONLY_ADMIN_TABS = new Set(["whatsapp", "bulksms", "session", "migration", "backup", "database"]);
 
 function isRoutePermitted(parsedRoute, profile) {
   if (!parsedRoute || parsedRoute.section === "unknown") return false;
@@ -257,10 +259,12 @@ function App() {
     setSessionWarningSeconds(0);
 
     const idleLimitMs = Math.max(1, Number(sessionPolicy.idleTimeoutMinutes || 15)) * 60 * 1000;
-    const warningMs =
-      Number(sessionPolicy.warningSeconds || 0) > 0
-        ? Math.min(Number(sessionPolicy.warningSeconds) * 1000, Math.max(idleLimitMs - 5000, 0))
-        : 0;
+    const rawCountdownMin =
+      sessionPolicy.countdownMinutes !== undefined
+        ? Number(sessionPolicy.countdownMinutes)
+        : (sessionPolicy.warningSeconds ? Math.round(Number(sessionPolicy.warningSeconds) / 60) : 3);
+    const countdownMs = Math.max(0, Number.isFinite(rawCountdownMin) ? rawCountdownMin : 3) * 60 * 1000;
+    const totalIdleLogoutMs = idleLimitMs + countdownMs;
     const lockLimitMs =
       Number(sessionPolicy.lockTimeoutMinutes || 0) > 0
         ? Number(sessionPolicy.lockTimeoutMinutes) * 60 * 1000
@@ -305,13 +309,13 @@ function App() {
       }
 
       const idleElapsedMs = now - guard.lastActivityAt;
-      if (idleElapsedMs >= idleLimitMs) {
+      if (idleElapsedMs >= totalIdleLogoutMs) {
         triggerSessionTimeout("idle_timeout");
         return true;
       }
 
-      if (warningMs > 0 && idleElapsedMs >= idleLimitMs - warningMs) {
-        const remSec = Math.max(1, Math.ceil((idleLimitMs - idleElapsedMs) / 1000));
+      if (countdownMs > 0 && idleElapsedMs >= idleLimitMs) {
+        const remSec = Math.max(1, Math.ceil((totalIdleLogoutMs - idleElapsedMs) / 1000));
         setSessionWarningSeconds((prev) => (prev === remSec ? prev : remSec));
       } else if (warningActiveRef.current) {
         setSessionWarningSeconds(0);
@@ -320,17 +324,14 @@ function App() {
       return false;
     };
 
-    const handleUserActivity = (event) => {
+    const handleUserActivity = () => {
       const now = Date.now();
       if (evaluateSession(now)) return;
-      // If the warning modal is visible, ignore passive mousemove/scroll/focus so user confirms deliberately.
-      if (warningActiveRef.current && ["mousemove", "scroll", "focus"].includes(event?.type)) {
+      // Once idle expires and the countdown popup appears, wait for explicit confirmation via the modal button.
+      if (warningActiveRef.current) {
         return;
       }
       guard.lastActivityAt = now;
-      if (warningActiveRef.current) {
-        setSessionWarningSeconds(0);
-      }
       if (profile?.status === "approved" && now - guard.lastSeenSyncAt > 60 * 1000) {
         guard.lastSeenSyncAt = now;
         updateDoc(doc(db, "users", activeDocId), { lastSeenAt: serverTimestamp() }).catch(() => {});
@@ -642,7 +643,7 @@ function App() {
       )}
       {user && sessionWarningSeconds > 0 && (
         <Modal
-          title="Session expiring soon"
+          title="Muda wa kikao umeisha — Endelea au Uondoke"
           onClose={() => {
             const now = Date.now();
             sessionGuardRef.current.lastActivityAt = now;
@@ -651,11 +652,30 @@ function App() {
           }}
         >
           <div className="form-stack">
-            <p className="notice">
-              No activity has been detected. Your session will automatically lock in{" "}
-              <strong>{sessionWarningSeconds}s</strong>.{" "}
+            <div
+              style={{
+                display: "grid",
+                placeItems: "center",
+                padding: "16px 12px",
+                borderRadius: 12,
+                background: "var(--surface-soft)",
+                border: "1px solid var(--primary-border)",
+                gap: 6,
+                textAlign: "center",
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 700, textTransform: "uppercase", color: "var(--muted)" }}>
+                Muda uliobaki kabla ya kujilogout
+              </span>
+              <strong style={{ fontSize: 34, fontVariantNumeric: "tabular-nums", color: "var(--primary-strong)", lineHeight: 1.1 }}>
+                {formatCountdown(sessionWarningSeconds * 1000)}
+              </strong>
+            </div>
+            <p className="notice" style={{ marginBottom: 4 }}>
+              Mfumo umekuwa kimya kwa dakika <strong>{sessionPolicy.idleTimeoutMinutes}</strong>.{" "}
+              Usipobonyeza kuendelea ndani ya muda huu, mfumo utajifunga wenyewe.{" "}
               {sessionPolicy.restoreLastPageOnTimeout
-                ? "When you sign back in, you will return to your exact last page."
+                ? "Ukirudi kuingia tena utafunguliwa ukurasa uliokuwa unatumia."
                 : ""}
             </p>
             <div className="modal-actions">
@@ -667,7 +687,7 @@ function App() {
                   logoutUser("manual", profile?.docId || profile?.uid || user.uid);
                 }}
               >
-                <LogOut size={16} /> Sign out now
+                <LogOut size={16} /> Ondoka Sasa (Sign out)
               </button>
               <button
                 type="button"
@@ -679,7 +699,7 @@ function App() {
                   setSessionWarningSeconds(0);
                 }}
               >
-                <ShieldCheck size={16} /> Keep Working
+                <ShieldCheck size={16} /> Endelea Kutumia Mfumo
               </button>
             </div>
           </div>
@@ -1045,7 +1065,10 @@ function Dashboard({ user, profile, activeModule, route, onModuleBack }) {
             { key: "admin:schools", page: "admin", adminTab: "schools", label: "Schools", icon: Building2 },
             { key: "admin:logs", page: "admin", adminTab: "logs", label: "Activity Logs", icon: ClipboardList },
             ...(isSuper
-              ? [{ key: "admin:whatsapp", page: "admin", adminTab: "whatsapp", label: "WhatsApp Setup", icon: MessageCircle }]
+              ? [
+                  { key: "admin:whatsapp", page: "admin", adminTab: "whatsapp", label: "WhatsApp Setup", icon: MessageCircle },
+                  { key: "admin:bulksms", page: "admin", adminTab: "bulksms", label: "Bulk SMS (Wadaiwa)", icon: Send },
+                ]
               : []),
           ],
         }

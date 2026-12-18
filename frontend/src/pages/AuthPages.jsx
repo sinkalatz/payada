@@ -129,6 +129,14 @@ export function AuthScreen({ installStatus, installNotice = "", onRefreshInstall
   }, [initialMode]);
 
   useEffect(() => {
+    if (!busy) return undefined;
+    const timer = setTimeout(() => {
+      setBusy(false);
+    }, 12000);
+    return () => clearTimeout(timer);
+  }, [busy]);
+
+  useEffect(() => {
     if (installStatus?.backendMissing) {
       setApiFailed(true);
     }

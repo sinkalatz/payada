@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Building2, Check, Clock, Copy, Database, Download, FileDown, KeyRound, Lock, LogOut, MessageCircle, Pencil, Plus, RefreshCw, Search, Server, ShieldCheck, SlidersHorizontal, Upload } from "lucide-react";
-import { addDoc, collection, db, deleteDoc, doc, downloadSqliteBackupFile, fetchMirrorSyncStatus, fetchNeonSchemaInfo, generateExternalMigrationSql, getConfiguredBackendUrl, getCurrentSyncProgress, getInstallStatus, getNeonStatus, initializeNeonTables, onSnapshot, query, revokeAllUserSessionsApi, revokeUserSessionApi, subscribeSyncProgress, switchDatabaseEngine, serverTimestamp, setDoc, testBackendConnection, testInstallConnection, unifiedSignOut, updateAdminAuthConfig, updateDoc } from "../services/dbClient";
+import { Building2, Check, Clock, Code2, Copy, Database, Download, FileDown, KeyRound, Lock, LogOut, MessageCircle, Pencil, Plus, RefreshCw, Search, Send, Server, ShieldCheck, SlidersHorizontal, Trash2, Upload } from "lucide-react";
+import { addDoc, collection, db, deleteDoc, deleteUserAccountApi, doc, downloadSqliteBackupFile, fetchBulkSmsConfig, fetchMirrorSyncStatus, fetchNeonSchemaInfo, generateExternalMigrationSql, getConfiguredBackendUrl, getCurrentSyncProgress, getInstallStatus, getNeonStatus, initializeNeonTables, onSnapshot, query, revokeAllUserSessionsApi, revokeUserSessionApi, saveBulkSmsConfig, sendBulkSmsMessages, subscribeSyncProgress, switchDatabaseEngine, serverTimestamp, setDoc, testBackendConnection, testInstallConnection, unifiedSignOut, updateAdminAuthConfig, updateDoc } from "../services/dbClient";
 import { isFirebaseReady, parseFirebaseConfigSnippet } from "../services/firebase";
 import { ListSkeleton, Loader, LoadingOverlay, Modal, Panel, DataTable, SyncProgressCard } from "../components/UiPrimitives";
 import { GitUpdateCard } from "../components/GitUpdateManager";
@@ -8,13 +8,17 @@ import { formatByteSize, inspectBackupFile, restoreBackupBundle, runDatabaseBack
 import { downloadSchoolYearExcelTemplate, executeSchoolYearExcelMigration, inspectSchoolYearExcelMigration } from "../services/excelMigration";
 import { downloadSchoolYearSqlTemplate } from "../services/sqlMigration";
 import {
+  DEFAULT_BULK_SMS_TEMPLATE,
   DEFAULT_SESSION_POLICY,
   DEFAULT_WHATSAPP_TEMPLATE,
+  buildSchoolFeeIndexes,
   currentYear,
+  isActiveStudent,
   schoolRoleOptions,
   superRoleOptions,
   currentAcademicYear,
   normalizeSessionPolicy,
+  resolveStudentFeeBreakdown,
   tokenDeadline,
   parseTimestampMs,
   formatCountdown,
@@ -29,6 +33,8 @@ import {
   friendlyUploadError,
   recordActivity,
   useCollection,
+  useScoped,
+  yearOptions,
   safeImageUrl,
   money,
   reportStatusClassName,
@@ -253,16 +259,716 @@ export function WhatsappSettingsPanel({ profile, settings, externalError }) {
   );
 }
 
+const SAMPLE_BULK_SMS_CODE = `// Node 18+ (global fetch)
+import { randomUUID } from "node:crypto";
+
+const res = await fetch("https://bulksms.oasistech.co.tz/v1/sms", {
+  method: "POST",
+  headers: {
+    "Authorization": "Bearer YOUR_API_KEY",
+    "Content-Type": "application/json",
+    "Idempotency-Key": randomUUID(),   // new per message; reuse it only to retry this same message
+  },
+  body: JSON.stringify({
+    // Multiple numbers — or personalize per recipient:
+    //   to: [{ number: "2557...", params: { name: "Amina" } }], message: "Habari {name}"
+    to: ["255712345678", "255713000111"],
+    sender: "YOUR_SENDER_ID",
+    message: "Hello from BulkSMS",
+  }),
+});
+console.log(await res.json());`;
+
+function parseBulkSmsSnippet(rawCode = "") {
+  const code = String(rawCode || "");
+  if (!code.trim()) {
+    return { found: false, errors: ["Bandika code za Bulk SMS kwanza."], parsed: {} };
+  }
+  const urlMatch = code.match(/fetch\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]/i) || code.match(/(https:\/\/[^\s"'`)]+)/i);
+  const authMatch = code.match(/["']?Authorization["']?\s*:\s*["'`](?:Bearer\s+)?([^"'`]+)["'`]/i);
+  const senderMatch = code.match(/["']?sender["']?\s*:\s*["'`]([^"'`]+)["'`]/i);
+  const messageMatch = code.match(/["']?message["']?\s*:\s*["'`]([^"'`]*)["'`]/i);
+  const hasIdempotency = /Idempotency-Key/i.test(code);
+
+  const parsed = {
+    endpointUrl: urlMatch ? urlMatch[1].trim() : "",
+    apiKey: authMatch ? authMatch[1].trim() : "",
+    senderId: senderMatch ? senderMatch[1].trim() : "",
+    sampleMessage: messageMatch ? messageMatch[1].trim() : "",
+    useIdempotencyKey: hasIdempotency,
+  };
+  return {
+    found: Boolean(parsed.endpointUrl || parsed.apiKey || parsed.senderId || parsed.sampleMessage),
+    parsed,
+  };
+}
+
+function buildBulkSmsDebtorMessage(template, debtor) {
+  const tpl = String(template || DEFAULT_BULK_SMS_TEMPLATE);
+  return tpl
+    .replaceAll("{student_name}", debtor.fullName || "")
+    .replaceAll("{fee_breakdown}", debtor.feeBreakdownText || "")
+    .replaceAll("{total_amount}", debtor.totalOweFormatted || "TZS 0")
+    .replaceAll("{class_name}", debtor.className || "")
+    .replaceAll("{school_name}", debtor.schoolName || "");
+}
+
+export function BulkSmsPanel({
+  profile,
+  schools = [],
+  schoolId = "",
+  activeYear = currentAcademicYear(),
+  availableYears = [],
+}) {
+  const [selectedSchoolId, setSelectedSchoolId] = useState(() => schoolId || schools[0]?.id || "");
+  const [selectedYear, setSelectedYear] = useState(() => activeYear || currentAcademicYear());
+  const [selectedClassId, setSelectedClassId] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [onlyValidPhone, setOnlyValidPhone] = useState(true);
+
+  const [codeInput, setCodeInput] = useState(SAMPLE_BULK_SMS_CODE);
+  const [endpointUrl, setEndpointUrl] = useState("https://bulksms.oasistech.co.tz/v1/sms");
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [hasSavedApiKey, setHasSavedApiKey] = useState(false);
+  const [savedApiKeyMasked, setSavedApiKeyMasked] = useState("");
+  const [senderId, setSenderId] = useState("");
+  const [useIdempotencyKey, setUseIdempotencyKey] = useState(true);
+  const [messageTemplate, setMessageTemplate] = useState(DEFAULT_BULK_SMS_TEMPLATE);
+  const [parsedCodeInfo, setParsedCodeInfo] = useState(null);
+
+  const [loadingConfig, setLoadingConfig] = useState(true);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [configNotice, setConfigNotice] = useState("");
+  const [configError, setConfigError] = useState("");
+
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [sendingSms, setSendingSms] = useState(false);
+  const [sendResult, setSendResult] = useState(null);
+  const [sendError, setSendError] = useState("");
+
+  useEffect(() => {
+    if (!selectedSchoolId && (schoolId || schools[0]?.id)) {
+      setSelectedSchoolId(schoolId || schools[0]?.id || "");
+    }
+  }, [schoolId, schools, selectedSchoolId]);
+
+  useEffect(() => {
+    let active = true;
+    setLoadingConfig(true);
+    fetchBulkSmsConfig()
+      .then((res) => {
+        if (!active || !res?.config) return;
+        const c = res.config;
+        if (c.endpointUrl) setEndpointUrl(c.endpointUrl);
+        if (c.senderId) setSenderId(c.senderId);
+        if (c.messageTemplate) setMessageTemplate(c.messageTemplate);
+        setUseIdempotencyKey(c.useIdempotencyKey !== false);
+        setHasSavedApiKey(Boolean(c.hasApiKey));
+        setSavedApiKeyMasked(c.apiKeyMasked || "");
+      })
+      .catch((err) => {
+        if (active) setConfigError(err?.message || "Imeshindikana kupakia mipangilio ya Bulk SMS.");
+      })
+      .finally(() => {
+        if (active) setLoadingConfig(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const scopedSchool = useMemo(
+    () => schools.find((s) => s.id === selectedSchoolId) || null,
+    [schools, selectedSchoolId],
+  );
+  const yearChoices = useMemo(() => {
+    const merged = new Set([
+      ...yearOptions(scopedSchool?.academicYears || []),
+      ...availableYears,
+      Number(selectedYear || currentAcademicYear()),
+    ]);
+    return [...merged].filter((y) => Number.isFinite(Number(y))).sort((a, b) => a - b);
+  }, [scopedSchool, availableYears, selectedYear]);
+
+  const { items: classes, loading: classesLoading } = useScoped("classes", selectedSchoolId, selectedYear, "name");
+  const { items: feeNames } = useScoped("feeNames", selectedSchoolId, selectedYear, "name");
+  const { items: feeTypes, loading: feeTypesLoading } = useScoped("feeTypes", selectedSchoolId, selectedYear, "name");
+  const { items: students, loading: studentsLoading } = useScoped("students", selectedSchoolId, selectedYear, "fullName");
+  const { items: payments, loading: paymentsLoading } = useScoped("payments", selectedSchoolId, selectedYear, "paidAt");
+
+  const debtors = useMemo(() => {
+    if (!selectedSchoolId) return [];
+    const indexes = buildSchoolFeeIndexes(classes, feeTypes, payments, feeNames);
+    const schoolName = scopedSchool?.name || "";
+    const out = [];
+
+    for (const student of students) {
+      if (!isActiveStudent(student)) continue;
+      const breakdown = resolveStudentFeeBreakdown(indexes, student);
+      const owedFees = [];
+      let totalOwe = 0;
+
+      for (const fee of breakdown.fees) {
+        const expected = Number(fee.amount || 0);
+        if (expected <= 0) continue;
+        const paid = Number(indexes.paidByStudentFeeKey.get(`${student.id}|${fee.id}`) || 0);
+        const owe = Math.max(expected - paid, 0);
+        if (owe > 0) {
+          totalOwe += owe;
+          owedFees.push({
+            id: fee.id,
+            name: fee.feeName || fee.name || "Fee",
+            expected,
+            paid,
+            owe,
+            oweFormatted: money.format(owe),
+          });
+        }
+      }
+
+      if (totalOwe <= 0 || owedFees.length === 0) continue;
+
+      const normalizedPhone = normalizeWhatsAppNumber(student.phone || "", "255");
+      const hasValidPhone = normalizedPhone.length >= 9 && normalizedPhone.length <= 15;
+      const className =
+        indexes.classById.get(student.classId)?.name ||
+        student.className ||
+        "-";
+      const feeBreakdownText = owedFees
+        .map((item) => `${item.name} (${item.oweFormatted})`)
+        .join(", ");
+      const totalOweFormatted = money.format(totalOwe);
+
+      out.push({
+        id: student.id,
+        fullName: String(student.fullName || "").trim(),
+        guardianName: String(student.guardianName || "").trim(),
+        rawPhone: String(student.phone || "").trim(),
+        normalizedPhone,
+        hasValidPhone,
+        classId: student.classId || "",
+        className,
+        schoolName,
+        owedFees,
+        feeBreakdownText,
+        totalOwe,
+        totalOweFormatted,
+      });
+    }
+
+    return out.sort((a, b) => b.totalOwe - a.totalOwe || a.fullName.localeCompare(b.fullName));
+  }, [classes, feeNames, feeTypes, payments, scopedSchool?.name, selectedSchoolId, students]);
+
+  const filteredDebtors = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return debtors.filter((d) => {
+      if (selectedClassId && d.classId !== selectedClassId) return false;
+      if (onlyValidPhone && !d.hasValidPhone) return false;
+      if (q) {
+        const hay = `${d.fullName} ${d.guardianName} ${d.rawPhone} ${d.normalizedPhone} ${d.className} ${d.feeBreakdownText}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [debtors, onlyValidPhone, searchQuery, selectedClassId]);
+
+  const selectableFilteredIds = useMemo(
+    () => filteredDebtors.filter((d) => d.hasValidPhone).map((d) => d.id),
+    [filteredDebtors],
+  );
+
+  const selectedValidDebtors = useMemo(
+    () => debtors.filter((d) => d.hasValidPhone && selectedIds.has(d.id)),
+    [debtors, selectedIds],
+  );
+
+  const allFilteredSelected =
+    selectableFilteredIds.length > 0 &&
+    selectableFilteredIds.every((id) => selectedIds.has(id));
+
+  const debtorsLoading = classesLoading || feeTypesLoading || studentsLoading || paymentsLoading;
+
+  function applyParsedCode(rawText, { notify = true } = {}) {
+    setConfigError("");
+    const res = parseBulkSmsSnippet(rawText);
+    if (!res.found) {
+      if (notify) setConfigError("Hatukuweza kutambua URL, Authorization, au Sender ID kwenye code uliyoweka.");
+      return;
+    }
+    const { parsed } = res;
+    if (parsed.endpointUrl) setEndpointUrl(parsed.endpointUrl);
+    if (parsed.apiKey && parsed.apiKey !== "YOUR_API_KEY") {
+      setApiKeyInput(parsed.apiKey);
+    }
+    if (parsed.senderId && parsed.senderId !== "YOUR_SENDER_ID") {
+      setSenderId(parsed.senderId);
+    }
+    setUseIdempotencyKey(parsed.useIdempotencyKey);
+    setParsedCodeInfo(parsed);
+    if (notify) {
+      setConfigNotice("Code imechanganuliwa na taarifa muhimu zimepangwa kwenye vyumba hapa chini. Hakikisha API Key na Sender ID halisi kabla ya kuhifadhi.");
+    }
+  }
+
+  async function handleSaveConfig(event) {
+    event.preventDefault();
+    setConfigError("");
+    setConfigNotice("");
+    setSavingConfig(true);
+    try {
+      const res = await saveBulkSmsConfig({
+        endpointUrl: endpointUrl.trim(),
+        apiKey: apiKeyInput.trim() || (hasSavedApiKey ? savedApiKeyMasked : ""),
+        senderId: senderId.trim(),
+        messageTemplate: messageTemplate.trim() || DEFAULT_BULK_SMS_TEMPLATE,
+        useIdempotencyKey,
+      });
+      if (res?.config) {
+        setEndpointUrl(res.config.endpointUrl);
+        setSenderId(res.config.senderId);
+        setMessageTemplate(res.config.messageTemplate || DEFAULT_BULK_SMS_TEMPLATE);
+        setUseIdempotencyKey(res.config.useIdempotencyKey !== false);
+        setHasSavedApiKey(Boolean(res.config.hasApiKey));
+        setSavedApiKeyMasked(res.config.apiKeyMasked || "");
+        setApiKeyInput("");
+      }
+      recordActivity({
+        action: "bulksms.config_updated",
+        actor: profile,
+        entity: "systemSettings",
+        entityId: "bulkSms",
+        details: { endpointUrl: endpointUrl.trim(), senderId: senderId.trim() },
+      });
+      setConfigNotice("Mipangilio ya Bulk SMS imehifadhiwa kwa usalama kwenye seva.");
+    } catch (err) {
+      setConfigError(err?.message || "Imeshindikana kuhifadhi mipangilio ya Bulk SMS.");
+    } finally {
+      setSavingConfig(false);
+    }
+  }
+
+  function toggleOne(id) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAllFiltered(checked) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of selectableFilteredIds) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  async function handleSendBulkSms() {
+    setSendError("");
+    setSendResult(null);
+    if (selectedValidDebtors.length === 0) {
+      setSendError("Tiki walau mwanafunzi mmoja mwenye deni na namba sahihi ya simu kabla ya kutuma.");
+      return;
+    }
+    if (!hasSavedApiKey && !apiKeyInput.trim()) {
+      setSendError("Hifadhi API Key na Sender ID halisi za Bulk SMS kwanza hapo juu.");
+      return;
+    }
+    setSendingSms(true);
+    try {
+      const recipients = selectedValidDebtors.map((d) => ({
+        studentId: d.id,
+        studentName: d.fullName,
+        phone: d.normalizedPhone,
+        message: buildBulkSmsDebtorMessage(messageTemplate, d),
+      }));
+      const res = await sendBulkSmsMessages({ recipients });
+      setSendResult(res);
+      recordActivity({
+        action: "bulksms.sent",
+        actor: profile,
+        schoolId: selectedSchoolId || null,
+        entity: "students",
+        details: { total: res?.total || recipients.length, sentCount: res?.sentCount || 0, failedCount: res?.failedCount || 0 },
+      });
+    } catch (err) {
+      setSendError(err?.message || "Imeshindikana kutuma Bulk SMS.");
+    } finally {
+      setSendingSms(false);
+    }
+  }
+
+  return (
+    <>
+      <Panel title="Mipangilio ya Code ya Bulk SMS (Super Admin Pekee)" className="full-span" style={{ position: "relative" }}>
+        <LoadingOverlay active={savingConfig} label="Inahifadhi mipangilio ya Bulk SMS..." sublabel="API Key inahifadhiwa kwa usalama upande wa seva" />
+        <div className="form-stack">
+          <p className="notice" style={{ margin: 0 }}>
+            Bandika code yako ya Bulk SMS hapa chini (mfano OasisTech API) ili mfumo uchambue sehemu muhimu kiotomatiki kwenye vyumba vyake.
+            <strong> Ujumbe wa chaguomsingi unaotumwa kwa wazazi/walezi ni wa Kiingereza</strong>, na taarifa za mwanafunzi, namba ya simu, aina ya ada, na jumla ya deni zinatoka moja kwa moja kwenye mfumo bila kubadilishwa.
+          </p>
+
+          <div className="form-stack" style={{ padding: 14, borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface-soft)" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <strong style={{ fontSize: 13.5, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Code2 size={16} /> Chumba cha Kubandika Code ya Bulk SMS (Sample Code)
+              </strong>
+              <div className="row-actions" style={{ gap: 8 }}>
+                <button
+                  type="button"
+                  className="action-button secondary-button compact-button"
+                  onClick={() => {
+                    setCodeInput(SAMPLE_BULK_SMS_CODE);
+                    applyParsedCode(SAMPLE_BULK_SMS_CODE);
+                  }}
+                >
+                  Weka Mfano wa Code
+                </button>
+                <button
+                  type="button"
+                  className="action-button primary compact-button"
+                  onClick={() => applyParsedCode(codeInput)}
+                >
+                  Changanua Code Kwenye Vyumba
+                </button>
+              </div>
+            </div>
+            <textarea
+              rows={9}
+              style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5 }}
+              value={codeInput}
+              onChange={(e) => setCodeInput(e.target.value)}
+              onPaste={(e) => {
+                const pasted = e.clipboardData?.getData("text");
+                if (pasted) {
+                  setTimeout(() => applyParsedCode(pasted, { notify: true }), 10);
+                }
+              }}
+              placeholder="Bandika code ya fetch('https://bulksms...') hapa..."
+            />
+            {parsedCodeInfo && (
+              <div className="row-actions" style={{ flexWrap: "wrap", gap: 8, fontSize: 12 }}>
+                <span className="status-pill status-approved">URL: {parsedCodeInfo.endpointUrl || "Haijapatikana"}</span>
+                <span className="status-pill status-approved">Sender ID: {parsedCodeInfo.senderId || "Haijawekwa"}</span>
+                <span className="status-pill status-approved">
+                  Idempotency-Key: {parsedCodeInfo.useIdempotencyKey ? "Imewashwa (randomUUID)" : "Imezimwa"}
+                </span>
+                {parsedCodeInfo.sampleMessage && (
+                  <span className="status-pill status-pending_token">Ujumbe wa mfano kwenye code: &ldquo;{parsedCodeInfo.sampleMessage}&rdquo;</span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={handleSaveConfig} className="form-stack">
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 12 }}>
+              <label style={{ padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "#fff" }}>
+                Chumba 1: Anwani ya API (Endpoint URL - HTTPS)
+                <input
+                  type="url"
+                  required
+                  value={endpointUrl}
+                  onChange={(e) => setEndpointUrl(e.target.value)}
+                  placeholder="https://bulksms.oasistech.co.tz/v1/sms"
+                  disabled={loadingConfig || savingConfig}
+                />
+                <small style={{ color: "var(--muted)" }}>URL inayotumika kutuma maombi ya POST SMS.</small>
+              </label>
+
+              <label style={{ padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "#fff" }}>
+                Chumba 2: API Key (Authorization Bearer)
+                <input
+                  type="password"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder={hasSavedApiKey ? `Imehifadhiwa (${savedApiKeyMasked}) — andika kubadilisha` : "Weka API Key halisi ya Bulk SMS"}
+                  disabled={loadingConfig || savingConfig}
+                />
+                <small style={{ color: hasSavedApiKey ? "var(--success)" : "var(--muted)" }}>
+                  {hasSavedApiKey
+                    ? `API Key imehifadhiwa salama (${savedApiKeyMasked}).`
+                    : "Badilisha YOUR_API_KEY kwa ufunguo wako halisi."}
+                </small>
+              </label>
+
+              <label style={{ padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "#fff" }}>
+                Chumba 3: Jina la Mtumaji (Sender ID)
+                <input
+                  required
+                  maxLength={32}
+                  value={senderId}
+                  onChange={(e) => setSenderId(e.target.value)}
+                  placeholder="Mfano: SCHOOLFEES au Jina la Shule"
+                  disabled={loadingConfig || savingConfig}
+                />
+                <small style={{ color: "var(--muted)" }}>Jina litakaloonekana kwenye simu ya mzazi/mlezi.</small>
+              </label>
+
+              <div style={{ padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "#fff", display: "grid", gap: 6, alignContent: "start" }}>
+                <span style={{ fontSize: 13, fontWeight: 700, color: "var(--text-secondary)" }}>Chumba 4: Usalama wa Kutuma Mara Moja</span>
+                <label className="checkbox-line" style={{ fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={useIdempotencyKey}
+                    onChange={(e) => setUseIdempotencyKey(e.target.checked)}
+                    disabled={loadingConfig || savingConfig}
+                  />
+                  <span>Tumia Idempotency-Key (randomUUID kwa kila SMS)</span>
+                </label>
+                <small style={{ color: "var(--muted)" }}>Huzuia ujumbe mmoja kutumwa mara mbili kimakosa.</small>
+              </div>
+            </div>
+
+            <div style={{ padding: 14, borderRadius: 10, border: "1px solid var(--primary-border)", background: "var(--surface-soft)", display: "grid", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong style={{ fontSize: 13.5 }}>Chumba 5: Sehemu ya Kurekebisha Ujumbe (Message Template — Kiingereza)</strong>
+                <button
+                  type="button"
+                  className="action-button secondary-button compact-button"
+                  onClick={() => setMessageTemplate(DEFAULT_BULK_SMS_TEMPLATE)}
+                >
+                  Rudisha Ujumbe wa Chaguomsingi
+                </button>
+              </div>
+              <textarea
+                required
+                rows={3}
+                value={messageTemplate}
+                onChange={(e) => setMessageTemplate(e.target.value)}
+                disabled={loadingConfig || savingConfig}
+              />
+              <small style={{ color: "var(--muted-strong)" }}>
+                Alama zinazojijaza moja kwa moja kutoka kwenye mfumo (<strong>hazibadilishwi kwa mwanafunzi</strong>):{" "}
+                <code>{"{student_name}"}</code> (Jina la mwanafunzi),{" "}
+                <code>{"{fee_breakdown}"}</code> (Aina za ada na kiasi),{" "}
+                <code>{"{total_amount}"}</code> (Jumla ya deni),{" "}
+                <code>{"{class_name}"}</code> (Darasa),{" "}
+                <code>{"{school_name}"}</code> (Shule).
+              </small>
+            </div>
+
+            {configError && <p className="error">{configError}</p>}
+            {configNotice && <p className="success">{configNotice}</p>}
+
+            <div className="row-actions">
+              <button type="submit" className="primary" disabled={loadingConfig || savingConfig}>
+                {savingConfig ? <Loader small /> : <Check size={16} />}
+                {savingConfig ? "Inahifadhi..." : "Hifadhi Mipangilio ya Bulk SMS"}
+              </button>
+            </div>
+          </form>
+        </div>
+      </Panel>
+
+      <Panel
+        title={`Orodha ya Wadaiwa wa Ada (${filteredDebtors.length} wanafunzi)`}
+        className="full-span"
+        style={{ position: "relative" }}
+        actions={(
+          <div className="row-actions" style={{ gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="action-button secondary-button compact-button"
+              disabled={selectableFilteredIds.length === 0 || sendingSms}
+              onClick={() => toggleAllFiltered(!allFilteredSelected)}
+            >
+              {allFilteredSelected ? "Ondoa Tiki Zote" : `Chagua Wote Wenye Namba (${selectableFilteredIds.length})`}
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={sendingSms || selectedValidDebtors.length === 0}
+              onClick={handleSendBulkSms}
+            >
+              {sendingSms ? <Loader small /> : <Send size={16} />}
+              {sendingSms
+                ? "Inatuma SMS..."
+                : `Tuma Bulk SMS Kwa Walioteuliwa (${selectedValidDebtors.length})`}
+            </button>
+          </div>
+        )}
+      >
+        <LoadingOverlay active={sendingSms} label="Inatuma ujumbe wa madeni (Bulk SMS)..." sublabel={`Inatuma kwa wazazi/walezi ${selectedValidDebtors.length}`} />
+        <div className="form-stack">
+          <p className="notice" style={{ margin: 0 }}>
+            <strong>Taarifa za kufetch (Jina la mwanafunzi, namba ya simu, aina ya ada, na kiasi cha deni) zimefungwa (Read-Only)</strong> ili zisiweze kubadilishwa. Tiki wanafunzi wenye namba za simu pekee unaotaka kuwatumia ujumbe.
+          </p>
+
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10 }}>
+            <label>
+              Chagua Shule
+              <select
+                value={selectedSchoolId}
+                onChange={(e) => {
+                  setSelectedSchoolId(e.target.value);
+                  setSelectedClassId("");
+                  setSelectedIds(new Set());
+                }}
+              >
+                <option value="">-- Chagua shule --</option>
+                {schools.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+            </label>
+
+            <label>
+              Mwaka wa Masomo
+              <select
+                value={selectedYear}
+                onChange={(e) => {
+                  setSelectedYear(Number(e.target.value));
+                  setSelectedClassId("");
+                  setSelectedIds(new Set());
+                }}
+              >
+                {yearChoices.map((y) => (
+                  <option key={y} value={y}>{y}</option>
+                ))}
+              </select>
+            </label>
+
+            <label>
+              Chuja kwa Darasa
+              <select value={selectedClassId} onChange={(e) => setSelectedClassId(e.target.value)}>
+                <option value="">Madarasa Yote</option>
+                {classes.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+            </label>
+
+            <label>
+              Tafuta Mwanafunzi au Simu
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Andika jina au namba..."
+              />
+            </label>
+          </div>
+
+          <label className="checkbox-line" style={{ margin: 0 }}>
+            <input
+              type="checkbox"
+              checked={onlyValidPhone}
+              onChange={(e) => setOnlyValidPhone(e.target.checked)}
+            />
+            <span>Onyesha wadaiwa wenye namba za simu pekee (Jumla yenye namba: {debtors.filter((d) => d.hasValidPhone).length} / {debtors.length})</span>
+          </label>
+
+          {sendError && <p className="error">{sendError}</p>}
+          {sendResult && (
+            <div className="success" style={{ display: "grid", gap: 6 }}>
+              <strong>
+                Matokeo ya Kutuma SMS: Zimetumwa {sendResult.sentCount} kati ya {sendResult.total}
+                {sendResult.failedCount > 0 ? ` (Zilizoshindikana: ${sendResult.failedCount})` : " (Zote zimetumwa!)"}
+              </strong>
+              {Array.isArray(sendResult.results) && sendResult.results.some((r) => !r.ok) && (
+                <div style={{ fontSize: 12, color: "var(--danger)" }}>
+                  {sendResult.results
+                    .filter((r) => !r.ok)
+                    .slice(0, 8)
+                    .map((r, i) => (
+                      <div key={i}>• {r.studentName} ({r.phone}): {r.error || `HTTP ${r.status}`}</div>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!selectedSchoolId ? (
+            <p className="empty-inline">Chagua shule hapo juu ili kuona orodha ya wanafunzi wanaodaiwa ada.</p>
+          ) : (
+            <DataTable
+              loading={debtorsLoading && debtors.length === 0}
+              loadingText="Inapakia taarifa za madeni ya wanafunzi..."
+              emptyText={
+                onlyValidPhone
+                  ? "Hakuna mdaiwa mwenye namba ya simu kwa vichujio ulivyochagua."
+                  : "Hakuna mwanafunzi anayedaiwa ada kwa shule na mwaka huu."
+              }
+              columns={[
+                "Tiki",
+                "Mwanafunzi & Darasa (Read-Only)",
+                "Namba ya Simu (Read-Only)",
+                "Aina ya Ada & Kiasi (Read-Only)",
+                "Jumla ya Deni (Read-Only)",
+                "Mfano wa Ujumbe Utakaotumwa (Kiingereza)",
+              ]}
+              items={filteredDebtors}
+              renderRow={(debtor) => {
+                const checked = debtor.hasValidPhone && selectedIds.has(debtor.id);
+                const previewText = buildBulkSmsDebtorMessage(messageTemplate, debtor);
+                return [
+                  <input
+                    type="checkbox"
+                    aria-label={`Chagua ${debtor.fullName}`}
+                    disabled={!debtor.hasValidPhone || sendingSms}
+                    checked={checked}
+                    onChange={() => toggleOne(debtor.id)}
+                    style={{ width: 18, height: 18, minHeight: 18, cursor: debtor.hasValidPhone ? "pointer" : "not-allowed" }}
+                  />,
+                  <div>
+                    <input
+                      type="text"
+                      readOnly
+                      value={debtor.fullName}
+                      aria-label="Jina la mwanafunzi (halibadiliki)"
+                      style={{ fontWeight: 700, background: "var(--surface-soft)", minHeight: 32, padding: "4px 8px" }}
+                    />
+                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                      Darasa: {debtor.className} {debtor.guardianName ? `• Mlezi: ${debtor.guardianName}` : ""}
+                    </div>
+                  </div>,
+                  debtor.hasValidPhone ? (
+                    <input
+                      type="text"
+                      readOnly
+                      value={debtor.normalizedPhone}
+                      aria-label="Namba ya simu (haibadiliki)"
+                      style={{ fontFamily: "ui-monospace, monospace", fontWeight: 700, background: "var(--surface-soft)", minHeight: 32, padding: "4px 8px" }}
+                    />
+                  ) : (
+                    <span className="status-pill status-pending_token">Hana namba sahihi</span>
+                  ),
+                  <div style={{ display: "grid", gap: 4 }}>
+                    {debtor.owedFees.map((f) => (
+                      <div key={f.id} style={{ fontSize: 12.5, padding: "3px 7px", borderRadius: 6, background: "var(--surface-soft)", border: "1px solid var(--line)" }}>
+                        <strong>{f.name}:</strong> {f.oweFormatted}
+                      </div>
+                    ))}
+                  </div>,
+                  <strong style={{ color: "var(--danger)", whiteSpace: "nowrap" }}>{debtor.totalOweFormatted}</strong>,
+                  <div style={{ fontSize: 12, lineHeight: 1.45, color: "var(--text-secondary)", maxWidth: 360, whiteSpace: "normal" }}>
+                    {previewText}
+                  </div>,
+                ];
+              }}
+            />
+          )}
+        </div>
+      </Panel>
+    </>
+  );
+}
+
 const SESSION_POLICY_PRESETS = [
   {
     key: "strict",
     label: "Strict Lab / Shared PC",
-    description: "5m idle, 1m PC lock/hidden, browser-close re-login",
+    description: "5m idle + 3m countdown popup, 1m PC lock/hidden, browser-close re-login",
     values: {
       idleTimeoutMinutes: 5,
+      countdownMinutes: 3,
       lockTimeoutMinutes: 1,
       sleepLockGraceSeconds: 15,
-      warningSeconds: 15,
+      warningSeconds: 180,
       maxSessionHours: 4,
       singleDeviceOnly: true,
       restoreLastPageOnTimeout: true,
@@ -273,7 +979,7 @@ const SESSION_POLICY_PRESETS = [
   {
     key: "standard",
     label: "Standard Office (Recommended)",
-    description: "15m idle, 2m PC lock/hidden, 12h max lifetime",
+    description: "15m idle + 3m countdown popup, 2m PC lock/hidden, 12h max lifetime",
     values: {
       ...DEFAULT_SESSION_POLICY,
     },
@@ -281,12 +987,13 @@ const SESSION_POLICY_PRESETS = [
   {
     key: "extended",
     label: "Extended Workday",
-    description: "45m idle, 5m PC lock/hidden, 24h max lifetime",
+    description: "45m idle + 5m countdown popup, 5m PC lock/hidden, 24h max lifetime",
     values: {
       idleTimeoutMinutes: 45,
+      countdownMinutes: 5,
       lockTimeoutMinutes: 5,
       sleepLockGraceSeconds: 45,
-      warningSeconds: 60,
+      warningSeconds: 300,
       maxSessionHours: 24,
       singleDeviceOnly: false,
       restoreLastPageOnTimeout: true,
@@ -389,7 +1096,9 @@ export function SessionSettingsPanel({ profile, users = [], usersLoading = false
         details: normalized,
       });
       setPolicySaved(
-        `Session limits saved: ${normalized.idleTimeoutMinutes}m idle, ${
+        `Session limits saved: ${normalized.idleTimeoutMinutes}m idle + ${
+          normalized.countdownMinutes === 0 ? "immediate logout (no countdown popup)" : `${normalized.countdownMinutes}m countdown wait`
+        }, ${
           normalized.lockTimeoutMinutes === 0 ? "lock timer off" : `${normalized.lockTimeoutMinutes}m lock/hidden`
         }, ${normalized.maxSessionHours}h max lifetime.`,
       );
@@ -523,17 +1232,27 @@ export function SessionSettingsPanel({ profile, users = [], usersLoading = false
               </label>
 
               <label>
-                Warning countdown before logout (seconds, 0–300)
+                Countdown wait time after idle expires (minutes, 0–60)
                 <input
                   type="number"
                   min={0}
-                  max={300}
+                  max={60}
                   required
-                  value={policyDraft.warningSeconds}
-                  onChange={(e) => setPolicyDraft({ ...policyDraft, warningSeconds: e.target.value })}
+                  value={policyDraft.countdownMinutes ?? 3}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const num = Number(val);
+                    setPolicyDraft({
+                      ...policyDraft,
+                      countdownMinutes: val,
+                      warningSeconds: Number.isFinite(num) ? Math.max(0, Math.min(3600, Math.round(num * 60))) : policyDraft.warningSeconds,
+                    });
+                  }}
                   disabled={loadingPolicy || savingPolicy}
                 />
-                <small style={{ color: "var(--muted)" }}>Prompt lets user click &ldquo;Keep Working&rdquo; before timeout.</small>
+                <small style={{ color: "var(--muted)" }}>
+                  After idle time ends, a popup counts down these minutes for the user to confirm or auto-logout (0 = immediate logout).
+                </small>
               </label>
 
               <label>
@@ -2632,7 +3351,7 @@ export function Admin({
   const allowedTabs = useMemo(
     () =>
       isSuper
-        ? ["users", "approvals", "register", "tokens", "schools", "logs", "whatsapp", "session", "migration", "backup", "database"]
+        ? ["users", "approvals", "register", "tokens", "schools", "logs", "whatsapp", "bulksms", "session", "migration", "backup", "database"]
         : ["users", "approvals", "register", "tokens", "schools", "logs"],
     [isSuper],
   );
@@ -2903,6 +3622,16 @@ export function Admin({
         />
       )}
 
+      {isSuper && activeTab === "bulksms" && (
+        <BulkSmsPanel
+          profile={profile}
+          schools={schools}
+          schoolId={effectiveSchoolId}
+          activeYear={activeYear}
+          availableYears={availableYears}
+        />
+      )}
+
       {isSuper && activeTab === "session" && (
         <SessionSettingsPanel
           profile={profile}
@@ -3008,12 +3737,21 @@ export function UserApprovalRow({ user, schools, profile, isSuper }) {
   const [role, setRole] = useState(user.role || "staff");
   const [schoolId, setSchoolId] = useState(user.schoolId || "");
   const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [error, setError] = useState("");
   const roleOptions = isSuper ? superRoleOptions : schoolRoleOptions;
   const canSave = isSuper
     ? role && (role === "super_admin" || schoolId)
     : user.status === "token_verified" && schoolId === profile.schoolId && schoolRoleOptions.includes(role);
   const schoolName = schools.find((school) => school.id === user.schoolId)?.name;
+  const selfDocId = String(profile?.docId || profile?.uid || "").trim();
+  const selfUid = String(profile?.uid || "").trim();
+  const isSelfUser = Boolean(
+    (user.id && (user.id === selfDocId || user.id === selfUid)) ||
+    (user.uid && (user.uid === selfDocId || user.uid === selfUid)),
+  );
+  const canDeleteUser = Boolean(isSuper && !isSelfUser);
 
   useEffect(() => {
     setRole(user.role || "staff");
@@ -3047,12 +3785,35 @@ export function UserApprovalRow({ user, schools, profile, isSuper }) {
     }
   }
 
+  async function handleConfirmDeleteUser() {
+    if (!canDeleteUser || deleting) return;
+    setError("");
+    setDeleting(true);
+    try {
+      await deleteUserAccountApi(user.id);
+      recordActivity({
+        action: "users.deleted",
+        actor: profile,
+        schoolId: user.schoolId || null,
+        entity: "users",
+        entityId: user.id,
+        details: { targetEmail: user.email || "", targetName: user.name || "", targetRole: user.role || "" },
+      });
+      setConfirmDeleteOpen(false);
+    } catch (err) {
+      setError(err?.message || "Failed to delete user account.");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <article className="user-row">
       <div className="user-summary">
         <div className="user-title-row">
           <strong>{user.name || user.email}</strong>
           <span className={`status-pill status-${user.status || "unknown"}`}>{user.status || "unknown"}</span>
+          {isSelfUser && <span className="status-pill status-approved">You</span>}
         </div>
         <span>{user.email}</span>
         <div className="user-meta">
@@ -3082,10 +3843,55 @@ export function UserApprovalRow({ user, schools, profile, isSuper }) {
             <input value={schools.find((school) => school.id === profile.schoolId)?.name || "Assigned school"} disabled />
           </label>
         )}
-        <button className="primary" onClick={approveUser} disabled={!canSave || busy || (!isSuper && user.status === "approved")}>
-          {busy ? <Loader small /> : user.status === "approved" ? "Save user" : "Approve user"}
-        </button>
+        <div className="row-actions" style={{ gap: 8, flexWrap: "wrap" }}>
+          <button className="primary" onClick={approveUser} disabled={!canSave || busy || deleting || (!isSuper && user.status === "approved")}>
+            {busy ? <Loader small /> : user.status === "approved" ? "Save user" : "Approve user"}
+          </button>
+          {canDeleteUser && (
+            <button
+              type="button"
+              className="action-button danger-button"
+              onClick={() => setConfirmDeleteOpen(true)}
+              disabled={busy || deleting}
+              title={`Delete user ${user.name || user.email}`}
+            >
+              {deleting ? <Loader small /> : <Trash2 size={15} />}
+              Delete User
+            </button>
+          )}
+        </div>
       </div>
+
+      {confirmDeleteOpen && (
+        <Modal title="Confirm Delete User" onClose={() => !deleting && setConfirmDeleteOpen(false)}>
+          <div className="form-stack">
+            <p className="notice" style={{ marginBottom: 4 }}>
+              Are you sure you want to permanently delete <strong>{user.name || user.email}</strong> ({user.email}) —{" "}
+              <strong>{roleLabel(user.role || "staff")}</strong>? This action removes their access immediately and cannot be undone.
+            </p>
+            {error && <p className="error">{error}</p>}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="action-button secondary-button"
+                onClick={() => setConfirmDeleteOpen(false)}
+                disabled={deleting}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="action-button danger-button"
+                onClick={handleConfirmDeleteUser}
+                disabled={deleting}
+              >
+                {deleting ? <Loader small /> : <Trash2 size={15} />}
+                {deleting ? "Deleting..." : "Confirm Delete User"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </article>
   );
 }

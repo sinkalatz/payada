@@ -23,6 +23,15 @@ export interface BackupDbTarget {
   firebaseConfig?: FirebaseWebConfig | null;
 }
 
+export interface BulkSmsConfig {
+  endpointUrl: string;
+  apiKey: string;
+  senderId: string;
+  messageTemplate: string;
+  useIdempotencyKey: boolean;
+  updatedAt?: string;
+}
+
 export interface RuntimeInstallConfig {
   installed: boolean;
   provider: DbProvider;
@@ -36,6 +45,7 @@ export interface RuntimeInstallConfig {
   allowedOrigins?: string[];
   gitRepoUrl?: string;
   gitBranch?: string;
+  bulkSmsConfig?: BulkSmsConfig | null;
   installedAt?: string;
   installedByEmail?: string;
 }
@@ -312,6 +322,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
       gitRepoUrl: stored?.gitRepoUrl || "",
       gitBranch: stored?.gitBranch || "",
+      bulkSmsConfig: stored?.bulkSmsConfig || null,
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -328,6 +339,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
       gitRepoUrl: stored?.gitRepoUrl || "",
       gitBranch: stored?.gitBranch || "",
+      bulkSmsConfig: stored?.bulkSmsConfig || null,
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -353,6 +365,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       backupDatabases: Array.isArray(stored?.backupDatabases) ? stored.backupDatabases : [],
       gitRepoUrl: stored?.gitRepoUrl || "",
       gitBranch: stored?.gitBranch || "",
+      bulkSmsConfig: stored?.bulkSmsConfig || null,
       installedAt: stored?.installedAt || "",
       installedByEmail: stored?.installedByEmail || "",
     };
@@ -365,6 +378,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
       googleClientId: envGoogleClientId || stored.googleClientId || "",
       gitRepoUrl: stored.gitRepoUrl || "",
       gitBranch: stored.gitBranch || "",
+      bulkSmsConfig: stored.bulkSmsConfig || null,
     };
   }
 
@@ -374,6 +388,7 @@ export function loadRuntimeInstallConfig(): RuntimeInstallConfig {
     googleClientId: envGoogleClientId || "",
     firebaseConfig: null,
     backupDatabases: [],
+    bulkSmsConfig: null,
   };
 }
 
@@ -413,6 +428,17 @@ export function saveRuntimeInstallConfig(next: RuntimeInstallConfig): RuntimeIns
       : undefined,
     gitRepoUrl: next.gitRepoUrl ? String(next.gitRepoUrl).trim() : "",
     gitBranch: next.gitBranch ? String(next.gitBranch).trim() : "",
+    bulkSmsConfig:
+      next.bulkSmsConfig && typeof next.bulkSmsConfig === "object"
+        ? {
+            endpointUrl: String(next.bulkSmsConfig.endpointUrl || "").trim(),
+            apiKey: String(next.bulkSmsConfig.apiKey || "").trim(),
+            senderId: String(next.bulkSmsConfig.senderId || "").trim(),
+            messageTemplate: String(next.bulkSmsConfig.messageTemplate || "").trim(),
+            useIdempotencyKey: next.bulkSmsConfig.useIdempotencyKey !== false,
+            updatedAt: String(next.bulkSmsConfig.updatedAt || new Date().toISOString()),
+          }
+        : null,
     installedAt: next.installedAt || new Date().toISOString(),
     installedByEmail: next.installedByEmail || "",
   };

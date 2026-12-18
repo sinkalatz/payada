@@ -41,9 +41,10 @@ export const TOKEN_WINDOW_MS = 5 * 60 * 1000;
 export const IDLE_LOGOUT_MS = 15 * 60 * 1000;
 export const DEFAULT_SESSION_POLICY = {
   idleTimeoutMinutes: 15,
+  countdownMinutes: 3,
   lockTimeoutMinutes: 2,
   sleepLockGraceSeconds: 60,
-  warningSeconds: 30,
+  warningSeconds: 180,
   maxSessionHours: 12,
   singleDeviceOnly: true,
   restoreLastPageOnTimeout: true,
@@ -60,11 +61,18 @@ function clampPolicyInt(raw, fallback, min, max) {
 
 export function normalizeSessionPolicy(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
+  const legacyWarningSec = src.warningSeconds !== undefined ? Number(src.warningSeconds) : undefined;
+  const derivedCountdown =
+    legacyWarningSec !== undefined && Number.isFinite(legacyWarningSec)
+      ? (legacyWarningSec <= 0 ? 0 : Math.max(1, Math.min(60, Math.round(legacyWarningSec / 60))))
+      : DEFAULT_SESSION_POLICY.countdownMinutes;
+  const countdownMinutes = clampPolicyInt(src.countdownMinutes, derivedCountdown, 0, 60);
   return {
     idleTimeoutMinutes: clampPolicyInt(src.idleTimeoutMinutes, DEFAULT_SESSION_POLICY.idleTimeoutMinutes, 1, 480),
+    countdownMinutes,
     lockTimeoutMinutes: clampPolicyInt(src.lockTimeoutMinutes, DEFAULT_SESSION_POLICY.lockTimeoutMinutes, 0, 120),
     sleepLockGraceSeconds: clampPolicyInt(src.sleepLockGraceSeconds, DEFAULT_SESSION_POLICY.sleepLockGraceSeconds, 10, 600),
-    warningSeconds: clampPolicyInt(src.warningSeconds, DEFAULT_SESSION_POLICY.warningSeconds, 0, 300),
+    warningSeconds: clampPolicyInt(src.warningSeconds, countdownMinutes * 60, 0, 3600),
     maxSessionHours: clampPolicyInt(src.maxSessionHours, DEFAULT_SESSION_POLICY.maxSessionHours, 1, 168),
     singleDeviceOnly: src.singleDeviceOnly === undefined ? DEFAULT_SESSION_POLICY.singleDeviceOnly : Boolean(src.singleDeviceOnly),
     restoreLastPageOnTimeout:
@@ -78,10 +86,13 @@ export function normalizeSessionPolicy(raw) {
 }
 
 export const SESSION_STORAGE_KEY = "schoolFeesActiveSessionId";
+export const SESSION_UID_STORAGE_KEY = "sfm_session_uid_v1";
 export const SESSION_STARTED_AT_KEY = "sfm_session_started_at_v1";
 export const ACTIVE_MODULE_STORAGE_KEY = "schoolFeesActiveModule";
 export const BOOTSTRAP_SETTINGS_ID = "bootstrap";
 export const DEFAULT_WHATSAPP_TEMPLATE = "Hello, your login token for {school} is {token}. It expires in {minutes} minutes.";
+export const DEFAULT_BULK_SMS_TEMPLATE =
+  "Hello Parent/Guardian of {student_name}, your child owes school fees for {fee_breakdown}. Total balance across all fees is {total_amount}. For further information, please visit the school for a solution.";
 export const currentYear = new Date().getFullYear();
 export const todayDate = () => new Date().toISOString().slice(0, 10);
 export const streams = ["A", "B", "C", "D", "E"];
@@ -118,17 +129,31 @@ export function makeSessionId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-export function getLocalSessionId() {
+export function getLocalSessionId(expectedUid = "") {
   try {
-    return window.localStorage.getItem(SESSION_STORAGE_KEY) || "";
+    const cleanUid = String(expectedUid || "").trim();
+    const sid = window.sessionStorage.getItem(SESSION_STORAGE_KEY) || window.localStorage.getItem(SESSION_STORAGE_KEY) || "";
+    if (!sid) return "";
+    if (cleanUid) {
+      const storedUid = window.sessionStorage.getItem(SESSION_UID_STORAGE_KEY) || window.localStorage.getItem(SESSION_UID_STORAGE_KEY) || "";
+      if (storedUid && storedUid !== cleanUid) {
+        return "";
+      }
+    }
+    return sid;
   } catch {
     return "";
   }
 }
 
-export function setLocalSessionId(sessionId) {
+export function setLocalSessionId(sessionId, uid = "") {
   try {
+    window.sessionStorage.setItem(SESSION_STORAGE_KEY, sessionId);
     window.localStorage.setItem(SESSION_STORAGE_KEY, sessionId);
+    if (uid) {
+      window.sessionStorage.setItem(SESSION_UID_STORAGE_KEY, String(uid));
+      window.localStorage.setItem(SESSION_UID_STORAGE_KEY, String(uid));
+    }
     if (!window.sessionStorage.getItem(SESSION_STARTED_AT_KEY)) {
       window.sessionStorage.setItem(SESSION_STARTED_AT_KEY, String(Date.now()));
     }
@@ -156,7 +181,10 @@ export function setLocalSessionStartedAt(ms = Date.now()) {
 
 export function clearLocalSessionId() {
   try {
+    window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    window.sessionStorage.removeItem(SESSION_UID_STORAGE_KEY);
     window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    window.localStorage.removeItem(SESSION_UID_STORAGE_KEY);
     window.sessionStorage.removeItem(SESSION_STARTED_AT_KEY);
   } catch {
     // Local storage can be unavailable in private browsing modes.
@@ -472,14 +500,15 @@ export async function recordActivity({ action, actor, schoolId = null, entity = 
 }
 
 export async function startUserSession(user, targetDocId = "", existingProfile = null) {
-  const existingSid = String(getActiveSessionId() || getLocalSessionId() || "").trim();
+  const uid = String(user?.uid || targetDocId || "").trim();
+  const existingSid = String(getActiveSessionId(uid) || getLocalSessionId(uid) || "").trim();
   const profileSid = String(existingProfile?.activeSessionId || "").trim();
   if (existingSid && (!profileSid || profileSid === existingSid)) {
-    setLocalSessionId(existingSid);
+    setLocalSessionId(existingSid, uid);
     return existingSid;
   }
   const sessionId = user?.isCustomSession && existingSid ? existingSid : makeSessionId();
-  setLocalSessionId(sessionId);
+  setLocalSessionId(sessionId, uid);
   const docId = String(targetDocId || user?.uid || "").trim();
   if (!docId) return sessionId;
   if (profileSid !== sessionId) {
@@ -608,20 +637,31 @@ export function useAuthProfile() {
     let profileUnsubscribe = null;
     let authEventSeq = 0;
     let cancelled = false;
+    let activeAuthKey = "";
     if (auth) {
       setPersistence(auth, browserLocalPersistence).catch((error) => console.error("Auth persistence failed", error));
     }
     const authUnsubscribe = onUnifiedAuthStateChanged(async (user) => {
+      const nextAuthKey = user
+        ? `${user.uid}:${user.isCustomSession ? "custom" : "fb"}:${getActiveSessionId(user.uid) || ""}`
+        : "";
+      if (user && nextAuthKey && nextAuthKey === activeAuthKey && profileUnsubscribe) {
+        return;
+      }
+
       const mySeq = ++authEventSeq;
       try {
         if (profileUnsubscribe) {
           profileUnsubscribe();
           profileUnsubscribe = null;
         }
-        clearAllSharedSubscriptions();
-        collectionCache.clear();
+        if (!user || (activeAuthKey && !activeAuthKey.startsWith(`${user.uid}:`))) {
+          clearAllSharedSubscriptions();
+          collectionCache.clear();
+        }
 
         if (!user) {
+          activeAuthKey = "";
           clearWarmQueryStorage();
           if (!cancelled && mySeq === authEventSeq) {
             setState({ loading: false, user: null, profile: null, error: "" });
@@ -629,6 +669,7 @@ export function useAuthProfile() {
           return;
         }
 
+        activeAuthKey = nextAuthKey;
         resetManualSignOutLock();
         if (!getLocalSessionStartedAt()) {
           setLocalSessionStartedAt(Date.now());
@@ -636,18 +677,26 @@ export function useAuthProfile() {
 
         // Immediately display the workspace Splash loader instead of leaving the login UI idle.
         setState((prev) => ({
-          loading: true,
+          loading: prev.user?.uid === user.uid && Boolean(prev.profile) ? false : true,
           user,
           profile: prev.user?.uid === user.uid ? prev.profile : null,
           error: "",
         }));
 
         const userRef = doc(db, "users", user.uid);
-        let snap = await getDoc(userRef);
+        let snap = await Promise.race([
+          getDoc(userRef),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("Account profile request timed out. Please check your connection and retry.")), 15000),
+          ),
+        ]);
         if (cancelled || mySeq !== authEventSeq) return;
 
         if (!snap.exists() && !user.isCustomSession) {
-          const synced = await syncExistingFirebaseUserToNeon(user.uid);
+          const synced = await Promise.race([
+            syncExistingFirebaseUserToNeon(user.uid).catch(() => false),
+            new Promise((resolve) => setTimeout(() => resolve(false), 8000)),
+          ]);
           if (cancelled || mySeq !== authEventSeq) return;
           if (synced) {
             snap = await getDoc(userRef);
@@ -661,13 +710,40 @@ export function useAuthProfile() {
         if (!snap.exists()) {
           const bootstrapped = await createInitialSuperAdminIfAllowed(user, activeUserRef);
           if (cancelled || mySeq !== authEventSeq) return;
+          const createdProfileFallback = normalizeClientProfile(
+            bootstrapped
+              ? {
+                  uid: user.uid,
+                  name: user.displayName || user.email?.split("@")[0] || "Super Admin",
+                  username: user.email?.split("@")[0] || "superadmin",
+                  email: String(user.email || "").toLowerCase(),
+                  photoURL: user.photoURL || "",
+                  role: "super_admin",
+                  status: "approved",
+                  schoolId: null,
+                  selectedYear: currentYear,
+                  bootstrappedSuperAdmin: true,
+                }
+              : {
+                  uid: user.uid,
+                  name: user.displayName || user.email?.split("@")[0] || "User",
+                  username: user.email?.split("@")[0] || "",
+                  email: String(user.email || "").toLowerCase(),
+                  photoURL: user.photoURL || "",
+                  role: "staff",
+                  status: "pending_token",
+                  schoolId: null,
+                  selectedYear: currentYear,
+                },
+            activeUserDocId,
+          );
           if (!bootstrapped) {
             await setDoc(activeUserRef, {
               uid: user.uid,
-              name: user.displayName || user.email?.split("@")[0] || "User",
-              username: user.email?.split("@")[0] || "",
-              email: String(user.email || "").toLowerCase(),
-              photoURL: user.photoURL || "",
+              name: createdProfileFallback.name,
+              username: createdProfileFallback.username,
+              email: createdProfileFallback.email,
+              photoURL: createdProfileFallback.photoURL,
               role: "staff",
               status: "pending_token",
               schoolId: null,
@@ -687,9 +763,10 @@ export function useAuthProfile() {
           });
           await startUserSession(user, activeUserDocId, null);
           if (cancelled || mySeq !== authEventSeq) return;
+          setState({ loading: false, user, profile: createdProfileFallback, error: "" });
         } else {
           const profileData = normalizeClientProfile(snap.data(), activeUserDocId);
-          const localSessionId = getActiveSessionId() || getLocalSessionId();
+          const localSessionId = getActiveSessionId(user.uid) || getLocalSessionId(user.uid);
           if (profileData?.activeSessionId && localSessionId && profileData.activeSessionId !== localSessionId) {
             const policySnap = await getDoc(doc(db, "systemSettings", "sessionPolicy")).catch(() => null);
             if (cancelled || mySeq !== authEventSeq) return;
@@ -703,6 +780,7 @@ export function useAuthProfile() {
               clearLocalSessionId();
               await unifiedSignOut("session_revoked");
               if (!cancelled && mySeq === authEventSeq) {
+                activeAuthKey = "";
                 setState({ loading: false, user: null, profile: null, error: "" });
               }
               return;
@@ -780,7 +858,7 @@ export function useAuthProfile() {
           (fresh) => {
             if (cancelled || mySeq !== authEventSeq) return;
             const profileData = fresh.exists() ? normalizeClientProfile(fresh.data(), fresh.id || activeUserDocId) : null;
-            const localSessionId = getActiveSessionId() || getLocalSessionId();
+            const localSessionId = getActiveSessionId(user.uid) || getLocalSessionId(user.uid);
             const isAdminRevoked =
               profileData &&
               !profileData.activeSessionId &&
@@ -793,6 +871,7 @@ export function useAuthProfile() {
               const endReason = isAdminRevoked ? "admin_revoked" : "session_revoked";
               markLastRouteEndedBySession(endReason);
               clearLocalSessionId();
+              activeAuthKey = "";
               void unifiedSignOut(endReason);
               setState({ loading: false, user: null, profile: null, error: "" });
               return;
@@ -802,12 +881,18 @@ export function useAuthProfile() {
           (error) => {
             if (cancelled || mySeq !== authEventSeq) return;
             console.error("Profile listener failed", error);
-            setState({ loading: false, user, profile: null, error: error.message || "Failed to load profile." });
+            setState((prev) => ({
+              loading: false,
+              user,
+              profile: prev.profile || null,
+              error: prev.profile ? "" : (error.message || "Failed to load profile."),
+            }));
           },
         );
       } catch (error) {
         if (cancelled || mySeq !== authEventSeq) return;
         console.error("Auth profile load failed", error);
+        activeAuthKey = "";
         setState({ loading: false, user: null, profile: null, error: error.message || "Failed to load account." });
         unifiedSignOut().catch(() => {});
       }

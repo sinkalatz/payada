@@ -378,30 +378,48 @@ function getStoredCustomToken() {
   }
 }
 
-function saveSessionIdLocally(sid) {
+const SESSION_UID_STORAGE_KEY = "sfm_session_uid_v1";
+
+function saveSessionIdLocally(sid, uid = "") {
   if (typeof window === "undefined") return;
   try {
     if (sid) {
       window.sessionStorage?.setItem(SESSION_ID_STORAGE_KEY, String(sid));
       window.localStorage?.setItem("schoolFeesActiveSessionId", String(sid));
+      if (uid) {
+        window.sessionStorage?.setItem(SESSION_UID_STORAGE_KEY, String(uid));
+        window.localStorage?.setItem(SESSION_UID_STORAGE_KEY, String(uid));
+      }
     } else {
       window.sessionStorage?.removeItem(SESSION_ID_STORAGE_KEY);
+      window.sessionStorage?.removeItem(SESSION_UID_STORAGE_KEY);
       window.localStorage?.removeItem("schoolFeesActiveSessionId");
+      window.localStorage?.removeItem(SESSION_UID_STORAGE_KEY);
     }
   } catch {
     // ignore storage errors
   }
 }
 
-export function getActiveSessionId() {
-  if (customSession?.sessionId) return customSession.sessionId;
+export function getActiveSessionId(expectedUid = "") {
+  const cleanExpectedUid = String(expectedUid || "").trim();
+  if (customSession?.sessionId) {
+    if (!cleanExpectedUid || customSession?.user?.uid === cleanExpectedUid) {
+      return customSession.sessionId;
+    }
+  }
   if (typeof window !== "undefined") {
     try {
-      return (
-        window.sessionStorage?.getItem(SESSION_ID_STORAGE_KEY) ||
-        window.localStorage?.getItem("schoolFeesActiveSessionId") ||
-        ""
-      );
+      const tabSid = window.sessionStorage?.getItem(SESSION_ID_STORAGE_KEY) || "";
+      const tabUid = window.sessionStorage?.getItem(SESSION_UID_STORAGE_KEY) || "";
+      if (tabSid && (!cleanExpectedUid || !tabUid || tabUid === cleanExpectedUid)) {
+        return tabSid;
+      }
+      const localSid = window.localStorage?.getItem("schoolFeesActiveSessionId") || "";
+      const localUid = window.localStorage?.getItem(SESSION_UID_STORAGE_KEY) || "";
+      if (localSid && (!cleanExpectedUid || (localUid && localUid === cleanExpectedUid))) {
+        return localSid;
+      }
     } catch {
       return "";
     }
@@ -474,10 +492,11 @@ export function setCustomAuthSession(session) {
   } else {
     markBrowserTabActive(false);
   }
-  const resolvedSid = String(session?.sessionId || session?.sid || getActiveSessionId() || "").trim();
+  const targetUid = String(session?.user?.uid || "").trim();
+  const resolvedSid = String(session?.sessionId || session?.sid || getActiveSessionId(targetUid) || "").trim();
   const resolvedToken = String(session?.token || "").trim();
   if (session?.sessionId || session?.sid) {
-    saveSessionIdLocally(resolvedSid);
+    saveSessionIdLocally(resolvedSid, targetUid);
   } else if (!session) {
     saveSessionIdLocally("");
   }
@@ -555,8 +574,8 @@ export async function restoreSessionFromServer({ force = false } = {}) {
         return null;
       }
       markBrowserTabActive(true);
-      const sid = String(json.sessionId || getActiveSessionId() || "").trim();
-      if (sid) saveSessionIdLocally(sid);
+      const sid = String(json.sessionId || getActiveSessionId(json.user.uid) || "").trim();
+      if (sid) saveSessionIdLocally(sid, json.user.uid);
       const resolvedToken = String(json.token || storedToken || "").trim();
       saveCustomTokenLocally(resolvedToken);
       customSession = {
@@ -590,10 +609,15 @@ export function onUnifiedAuthStateChanged(callback) {
   let unsubFb = null;
   let sessionBootResolved = Boolean(customSession?.user);
   let fbBootResolved = !auth || Boolean(auth?.currentUser);
+  let hasEmitted = false;
+  let lastEmittedKey = "";
 
   const emit = (forcedNull = false) => {
     if (forcedNull || signingOutForceNull) {
       latestFbUser = null;
+      if (hasEmitted && lastEmittedKey === "__null__") return;
+      hasEmitted = true;
+      lastEmittedKey = "__null__";
       callback(null);
       return;
     }
@@ -602,6 +626,14 @@ export function onUnifiedAuthStateChanged(callback) {
     if (!resolvedUser && (!sessionBootResolved || (firebasePrimary && !fbBootResolved))) {
       return;
     }
+    const nextKey = resolvedUser
+      ? `${resolvedUser.uid}:${resolvedUser.isCustomSession ? "custom" : "fb"}:${customSession?.sessionId || ""}`
+      : "__null__";
+    if (hasEmitted && nextKey === lastEmittedKey) {
+      return;
+    }
+    hasEmitted = true;
+    lastEmittedKey = nextKey;
     callback(resolvedUser);
   };
 
@@ -3606,3 +3638,65 @@ export async function pullGitSystemUpdates() {
   }
 }
 
+export async function deleteUserAccountApi(userId) {
+  const cleanId = String(userId || "").trim();
+  if (!cleanId) {
+    throw new Error("Target user ID is required.");
+  }
+  const endWrite = beginTrackedDbWrite();
+  try {
+    const res = await apiFetch(
+      "/api/admin/delete-user",
+      {
+        method: "POST",
+        body: JSON.stringify({ userId: cleanId }),
+      },
+      30000,
+    );
+    if (res?.mode === "firebase_client") {
+      assertFirebaseDbReady();
+      await fbDeleteDoc(fbDoc(fbDb, "users", cleanId));
+    }
+    clearDbClientCaches("users");
+    notifyCollectionSubscribers("users");
+    return res;
+  } finally {
+    endWrite();
+  }
+}
+
+export async function fetchBulkSmsConfig() {
+  return apiFetch("/api/admin/bulksms/config", { method: "GET" }, 20000);
+}
+
+export async function saveBulkSmsConfig(payload) {
+  const endWrite = beginTrackedDbWrite();
+  try {
+    return await apiFetch(
+      "/api/admin/bulksms/config",
+      {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      },
+      30000,
+    );
+  } finally {
+    endWrite();
+  }
+}
+
+export async function sendBulkSmsMessages(payload) {
+  const endWrite = beginTrackedDbWrite();
+  try {
+    return await apiFetch(
+      "/api/admin/bulksms/send",
+      {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      },
+      120000,
+    );
+  } finally {
+    endWrite();
+  }
+}

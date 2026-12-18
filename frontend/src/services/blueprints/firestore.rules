@@ -74,7 +74,8 @@ service cloud.firestore {
       allow delete: if signedIn()
         && request.auth.uid == userId
         && resource.data.status == "pending_token";
-      allow update, delete: if isSuperAdmin();
+      allow update: if isSuperAdmin();
+      allow delete: if isSuperAdmin() && request.auth.uid != userId;
       allow update: if isSchoolAdmin()
         && resource.data.schoolId == profile().schoolId
         && request.resource.data.schoolId == profile().schoolId
